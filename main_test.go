@@ -1,0 +1,750 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-git/go-billy/v5/memfs"
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/storage/memory"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNormalize(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected string
+	}{
+		{
+			name:     "removes leading whitespace",
+			input:    "    hello world",
+			expected: "hello world",
+		},
+		{
+			name:     "removes trailing whitespace",
+			input:    "hello world    ",
+			expected: "hello world",
+		},
+		{
+			name:     "removes both leading and trailing",
+			input:    "   hello world   ",
+			expected: "hello world",
+		},
+		{
+			name:     "preserves internal whitespace",
+			input:    "hello    world",
+			expected: "hello    world",
+		},
+		{
+			name:     "handles tabs",
+			input:    "\t\thello world\t\t",
+			expected: "hello world",
+		},
+		{
+			name:     "handles empty string",
+			input:    "",
+			expected: "",
+		},
+		{
+			name:     "handles whitespace-only string",
+			input:    "    ",
+			expected: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := normalize(tt.input)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestCountCommonWords(t *testing.T) {
+	tests := []struct {
+		name     string
+		a        []string
+		b        []string
+		expected int
+	}{
+		{
+			name:     "no common words",
+			a:        []string{"foo", "bar"},
+			b:        []string{"baz", "qux"},
+			expected: 0,
+		},
+		{
+			name:     "all common words",
+			a:        []string{"foo", "bar"},
+			b:        []string{"foo", "bar"},
+			expected: 2,
+		},
+		{
+			name:     "some common words",
+			a:        []string{"foo", "bar", "baz"},
+			b:        []string{"foo", "qux", "baz"},
+			expected: 2,
+		},
+		{
+			name:     "empty slices",
+			a:        []string{},
+			b:        []string{},
+			expected: 0,
+		},
+		{
+			name:     "one empty slice",
+			a:        []string{"foo"},
+			b:        []string{},
+			expected: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := countCommonWords(tt.a, tt.b)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestCompareMoves(t *testing.T) {
+	tests := []struct {
+		name                string
+		removed             []Line
+		added               []Line
+		expectedPureMove    int
+		expectedSubstantive int
+	}{
+		{
+			name: "perfect match - pure extraction",
+			removed: []Line{
+				{Content: "line 1", LineNumber: 1, Normalized: "line 1"},
+				{Content: "line 2", LineNumber: 2, Normalized: "line 2"},
+				{Content: "line 3", LineNumber: 3, Normalized: "line 3"},
+			},
+			added: []Line{
+				{Content: "line 1", LineNumber: 1, Normalized: "line 1"},
+				{Content: "line 2", LineNumber: 2, Normalized: "line 2"},
+				{Content: "line 3", LineNumber: 3, Normalized: "line 3"},
+			},
+			expectedPureMove:    3,
+			expectedSubstantive: 0,
+		},
+		{
+			name: "whitespace differences - still pure after normalization",
+			removed: []Line{
+				{Content: "  line 1", LineNumber: 1, Normalized: "line 1"},
+				{Content: "line 2  ", LineNumber: 2, Normalized: "line 2"},
+			},
+			added: []Line{
+				{Content: "line 1", LineNumber: 1, Normalized: "line 1"},
+				{Content: "  line 2", LineNumber: 2, Normalized: "line 2"},
+			},
+			expectedPureMove:    2,
+			expectedSubstantive: 0,
+		},
+		{
+			name: "substantive changes",
+			removed: []Line{
+				{Content: "old line", LineNumber: 1, Normalized: "old line"},
+			},
+			added: []Line{
+				{Content: "new line", LineNumber: 1, Normalized: "new line"},
+			},
+			expectedPureMove:    0,
+			expectedSubstantive: 1, // Paired as one substantive change (removed→added)
+		},
+		{
+			name: "mixed - some pure, some changed",
+			removed: []Line{
+				{Content: "line 1", LineNumber: 1, Normalized: "line 1"},
+				{Content: "old line", LineNumber: 2, Normalized: "old line"},
+				{Content: "line 3", LineNumber: 3, Normalized: "line 3"},
+			},
+			added: []Line{
+				{Content: "line 1", LineNumber: 1, Normalized: "line 1"},
+				{Content: "new line", LineNumber: 2, Normalized: "new line"},
+				{Content: "line 3", LineNumber: 3, Normalized: "line 3"},
+			},
+			expectedPureMove:    2,
+			expectedSubstantive: 1, // old line and new line paired together
+		},
+		{
+			name: "Nix to Bash transformation - like the spec example",
+			removed: []Line{
+				{Content: "if [[ -n \"''${VAR}\" ]]; then", LineNumber: 1, Normalized: "if [[ -n \"''${VAR}\" ]]; then"},
+				{Content: "  echo \"test\"", LineNumber: 2, Normalized: "echo \"test\""},
+			},
+			added: []Line{
+				{Content: "if [[ -n \"${VAR}\" ]]; then", LineNumber: 1, Normalized: "if [[ -n \"${VAR}\" ]]; then"},
+				{Content: "echo \"test\"", LineNumber: 2, Normalized: "echo \"test\""},
+			},
+			expectedPureMove:    1, // echo line matches
+			expectedSubstantive: 1, // if statement paired as one change (''${VAR} vs ${VAR})
+		},
+		{
+			name:                "empty diffs",
+			removed:             []Line{},
+			added:               []Line{},
+			expectedPureMove:    0,
+			expectedSubstantive: 0,
+		},
+		{
+			name:    "only additions",
+			removed: []Line{},
+			added: []Line{
+				{Content: "new line 1", LineNumber: 1, Normalized: "new line 1"},
+				{Content: "new line 2", LineNumber: 2, Normalized: "new line 2"},
+			},
+			expectedPureMove:    0,
+			expectedSubstantive: 2,
+		},
+		{
+			name: "only removals",
+			removed: []Line{
+				{Content: "old line 1", LineNumber: 1, Normalized: "old line 1"},
+				{Content: "old line 2", LineNumber: 2, Normalized: "old line 2"},
+			},
+			added:               []Line{},
+			expectedPureMove:    0,
+			expectedSubstantive: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := compareMoves(tt.removed, tt.added)
+			assert.Equal(t, tt.expectedPureMove, result.PureMove, "Pure move count mismatch")
+			assert.Equal(t, tt.expectedSubstantive, len(result.Substantive), "Substantive changes count mismatch")
+		})
+	}
+}
+
+func TestCompareMoves_NixToBashExample(t *testing.T) {
+	removed := []Line{
+		{Content: "    shellHook = ''", LineNumber: 1},
+		{Content: "      if [[ ! -d \".beads\" && \"''${BD_SKIP_SETUP:-}\" != \"true\" ]]; then", LineNumber: 2},
+		{Content: "        branch_arg=\"--branch ''${BD_BRANCH}\"", LineNumber: 3},
+		{Content: "        ${./setup-mcp.sh}", LineNumber: 4},
+		{Content: "      fi", LineNumber: 5},
+	}
+
+	added := []Line{
+		{Content: "#!/usr/bin/env bash", LineNumber: 1},
+		{Content: "set -euo pipefail", LineNumber: 2},
+		{Content: "", LineNumber: 3},
+		{Content: "if [[ ! -d \".beads\" && \"${BD_SKIP_SETUP:-}\" != \"true\" ]]; then", LineNumber: 4},
+		{Content: "  branch_arg=\"--branch ${BD_BRANCH}\"", LineNumber: 5},
+		{Content: "  ${SETUP_MCP_SCRIPT}", LineNumber: 6},
+		{Content: "fi", LineNumber: 7},
+	}
+
+	for i := range removed {
+		removed[i].Normalized = normalize(removed[i].Content)
+	}
+	for i := range added {
+		added[i].Normalized = normalize(added[i].Content)
+	}
+
+	result := compareMoves(removed, added)
+
+	assert.Greater(t, result.PureMove, 0, "Should have at least one pure move")
+
+	// Should find substantive changes for:
+	// - shellHook = '' removed
+	// - #!/usr/bin/env bash added
+	// - set -euo pipefail added
+	// - ''${VAR} → ${VAR} transformations
+	// - ${./setup-mcp.sh} → ${SETUP_MCP_SCRIPT} change
+	assert.Greater(t, len(result.Substantive), 0, "Should have substantive changes")
+
+	// Verify that transformations are detected
+	hasNixToBashTransform := false
+	for _, diff := range result.Substantive {
+		if diff.RemovedLine.Content != "" && diff.AddedLine != nil {
+			// Check if this is a Nix → Bash variable transformation
+			if containsString(diff.RemovedLine.Content, "''${") &&
+				containsString(diff.AddedLine.Content, "${") &&
+				!containsString(diff.AddedLine.Content, "''${") {
+				hasNixToBashTransform = true
+				break
+			}
+		}
+	}
+
+	assert.True(t, hasNixToBashTransform, "Should detect Nix to Bash variable transformations")
+}
+
+func TestPrintResults(t *testing.T) {
+	// This is more of an integration test to ensure printResults doesn't panic
+	result := DiffResult{
+		Removed: []Line{
+			{Content: "old line", LineNumber: 1, Normalized: "old line"},
+		},
+		Added: []Line{
+			{Content: "new line", LineNumber: 1, Normalized: "new line"},
+		},
+		PureMove: 5,
+		Substantive: []Difference{
+			{
+				RemovedLine: Line{Content: "old line", LineNumber: 1},
+				AddedLine:   &Line{Content: "new line", LineNumber: 1},
+			},
+		},
+	}
+
+	assert.NotPanics(t, func() {
+		printResults("source.txt", "dest.txt", result)
+	})
+}
+
+func containsString(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && indexString(s, substr) >= 0)
+}
+
+func indexString(s, substr string) int {
+	for i := 0; i <= len(s)-len(substr); i++ {
+		if s[i:i+len(substr)] == substr {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestDetectFilePairs(t *testing.T) {
+	repo, err := git.PlainOpen(".")
+	if err != nil {
+		t.Skipf("Skipping test: %v", err)
+		return
+	}
+
+	pairs, err := detectFilePairs(repo, "e7c7b8a")
+	if err != nil {
+		t.Skipf("Skipping test: %v", err)
+		return
+	}
+
+	assert.NotEmpty(t, pairs, "Should detect at least one file pair")
+
+	// Check if our test files are in the detected pairs
+	found := false
+	for _, pair := range pairs {
+		if pair.Source == "test_source.txt" && pair.Dest == "test_dest.txt" {
+			found = true
+			break
+		}
+	}
+
+	assert.True(t, found, "Should detect test_source.txt → test_dest.txt pair")
+}
+
+func createTestRepo(t *testing.T) *git.Repository {
+	t.Helper()
+
+	storer := memory.NewStorage()
+	fs := memfs.New()
+
+	repo, err := git.Init(storer, fs)
+	require.NoError(t, err)
+
+	return repo
+}
+
+func commitFile(t *testing.T, repo *git.Repository, path, content string) plumbing.Hash {
+	t.Helper()
+
+	w, err := repo.Worktree()
+	require.NoError(t, err)
+
+	file, err := w.Filesystem.Create(path)
+	require.NoError(t, err)
+
+	_, err = file.Write([]byte(content))
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+
+	_, err = w.Add(path)
+	require.NoError(t, err)
+
+	hash, err := w.Commit("test commit", &git.CommitOptions{
+		Author: &object.Signature{
+			Name:  "Test",
+			Email: "test@example.com",
+			When:  time.Now(),
+		},
+	})
+	require.NoError(t, err)
+
+	return hash
+}
+
+func TestDetectFilePairs_InMemory(t *testing.T) {
+	tests := []struct {
+		name          string
+		setup         func(*testing.T, *git.Repository) string
+		expectedPairs []FilePair
+	}{
+		{
+			name: "basic extraction - modified and added in same dir",
+			setup: func(t *testing.T, repo *git.Repository) string {
+				commitFile(t, repo, "src/main.go", "package main\n\nfunc old() {}\n")
+
+				w, err := repo.Worktree()
+				require.NoError(t, err)
+
+				file, err := w.Filesystem.Create("src/main.go")
+				require.NoError(t, err)
+				_, err = file.Write([]byte("package main\n"))
+				require.NoError(t, err)
+				require.NoError(t, file.Close())
+
+				newFile, err := w.Filesystem.Create("src/utils.go")
+				require.NoError(t, err)
+				_, err = newFile.Write([]byte("package main\n\nfunc old() {}\n"))
+				require.NoError(t, err)
+				require.NoError(t, newFile.Close())
+
+				_, err = w.Add("src/main.go")
+				require.NoError(t, err)
+				_, err = w.Add("src/utils.go")
+				require.NoError(t, err)
+
+				hash, err := w.Commit("extract function", &git.CommitOptions{
+					Author: &object.Signature{
+						Name:  "Test",
+						Email: "test@example.com",
+						When:  time.Now(),
+					},
+				})
+				require.NoError(t, err)
+
+				return hash.String()
+			},
+			expectedPairs: []FilePair{
+				{Source: "src/main.go", Dest: "src/utils.go"},
+			},
+		},
+		{
+			name: "no pairs - only modifications",
+			setup: func(t *testing.T, repo *git.Repository) string {
+				commitFile(t, repo, "src/main.go", "v1")
+
+				w, err := repo.Worktree()
+				require.NoError(t, err)
+
+				file, err := w.Filesystem.Create("src/main.go")
+				require.NoError(t, err)
+				_, err = file.Write([]byte("v2"))
+				require.NoError(t, err)
+				require.NoError(t, file.Close())
+
+				_, err = w.Add("src/main.go")
+				require.NoError(t, err)
+
+				hash, err := w.Commit("modify", &git.CommitOptions{
+					Author: &object.Signature{
+						Name:  "Test",
+						Email: "test@example.com",
+						When:  time.Now(),
+					},
+				})
+				require.NoError(t, err)
+
+				return hash.String()
+			},
+			expectedPairs: []FilePair{},
+		},
+		{
+			name: "different directories - no pairing",
+			setup: func(t *testing.T, repo *git.Repository) string {
+				commitFile(t, repo, "src/main.go", "package main\n\nfunc old() {}\n")
+
+				w, err := repo.Worktree()
+				require.NoError(t, err)
+
+				file, err := w.Filesystem.Create("src/main.go")
+				require.NoError(t, err)
+				_, err = file.Write([]byte("package main\n"))
+				require.NoError(t, err)
+				require.NoError(t, file.Close())
+
+				newFile, err := w.Filesystem.Create("lib/utils.go")
+				require.NoError(t, err)
+				_, err = newFile.Write([]byte("package lib\n\nfunc old() {}\n"))
+				require.NoError(t, err)
+				require.NoError(t, newFile.Close())
+
+				_, err = w.Add("src/main.go")
+				require.NoError(t, err)
+				_, err = w.Add("lib/utils.go")
+				require.NoError(t, err)
+
+				hash, err := w.Commit("extract to different dir", &git.CommitOptions{
+					Author: &object.Signature{
+						Name:  "Test",
+						Email: "test@example.com",
+						When:  time.Now(),
+					},
+				})
+				require.NoError(t, err)
+
+				return hash.String()
+			},
+			expectedPairs: []FilePair{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := createTestRepo(t)
+			commitHash := tt.setup(t, repo)
+
+			pairs, err := detectFilePairs(repo, commitHash)
+			require.NoError(t, err)
+
+			assert.Equal(t, len(tt.expectedPairs), len(pairs), "Should detect correct number of pairs")
+
+			for i, expectedPair := range tt.expectedPairs {
+				if i < len(pairs) {
+					assert.Equal(t, expectedPair.Source, pairs[i].Source)
+					assert.Equal(t, expectedPair.Dest, pairs[i].Dest)
+				}
+			}
+		})
+	}
+}
+
+func TestFriendlyGitError(t *testing.T) {
+	tests := []struct {
+		name       string
+		gitOutput  string
+		commit     string
+		wantSubstr string
+	}{
+		{
+			name:       "unknown revision",
+			gitOutput:  "fatal: ambiguous argument 'abc123': unknown revision or path not in the working tree.",
+			commit:     "abc123",
+			wantSubstr: "Commit 'abc123' not found",
+		},
+		{
+			name:       "not a git repository",
+			gitOutput:  "fatal: not a git repository (or any of the parent directories): .git",
+			commit:     "HEAD",
+			wantSubstr: "Not a git repository",
+		},
+		{
+			name:       "no commits yet",
+			gitOutput:  "fatal: your current branch 'main' does not have any commits yet",
+			commit:     "HEAD",
+			wantSubstr: "Repository has no commits yet",
+		},
+		{
+			name:       "generic git error",
+			gitOutput:  "fatal: some other error",
+			commit:     "HEAD",
+			wantSubstr: "Git error:",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := friendlyGitError(tt.gitOutput, tt.commit)
+			assert.Contains(t, result, tt.wantSubstr)
+		})
+	}
+}
+
+func TestColorize(t *testing.T) {
+	tests := []struct {
+		name     string
+		text     string
+		color    string
+		noColor  bool
+		expected string
+	}{
+		{
+			name:     "with color enabled",
+			text:     "hello",
+			color:    colorRed,
+			noColor:  false,
+			expected: "\033[31mhello\033[0m",
+		},
+		{
+			name:     "with color disabled",
+			text:     "hello",
+			color:    colorRed,
+			noColor:  true,
+			expected: "hello",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Save and restore the global noColor flag
+			oldNoColor := noColor
+			defer func() { noColor = oldNoColor }()
+
+			noColor = tt.noColor
+			result := colorize(tt.text, tt.color)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestGetDir(t *testing.T) {
+	tests := []struct {
+		path     string
+		expected string
+	}{
+		{"path/to/file.txt", "path/to"},
+		{"file.txt", "."},
+		{"a/b/c/d.txt", "a/b/c"},
+		{"", "."},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			result := getDir(tt.path)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+// Test with data from the spec's example commit 6f9a875
+func TestSpec_NixToBashExtraction(t *testing.T) {
+	// This test uses actual lines from the spec's example commit
+	// Lines removed from agents/claude-code/default.nix
+	removed := []Line{
+		{Content: "    shellHook = ''", LineNumber: 1},
+		{Content: "      export CLAUDE_TEMPLATE=\"${./claude.template.md}\"", LineNumber: 2},
+		{Content: "      export SETTINGS_TEMPLATE=\"${./settings.template.json}\"", LineNumber: 3},
+		{Content: "", LineNumber: 4},
+		{Content: "      # Source .env files if they exist (for API key auth)", LineNumber: 5},
+		{Content: "      [ -f .env ] && source .env", LineNumber: 6},
+		{Content: "      if [[ ! -d \".beads\" && \"''${BD_SKIP_SETUP:-}\" != \"true\" ]]; then", LineNumber: 7},
+		{Content: "        echo \"Initializing beads for task tracking...\"", LineNumber: 8},
+		{Content: "        if [[ -n \"''${BD_BRANCH:-}\" ]]; then", LineNumber: 9},
+		{Content: "          branch_arg=\"--branch ''${BD_BRANCH}\"", LineNumber: 10},
+		{Content: "          echo \"  Using branch: ''${BD_BRANCH}\"", LineNumber: 11},
+		{Content: "        fi", LineNumber: 12},
+		{Content: "      fi", LineNumber: 13},
+		{Content: "      ${./setup-mcp.sh}", LineNumber: 14},
+		{Content: "    '';", LineNumber: 15},
+	}
+
+	// Lines added to agents/claude-code/setup-shell.sh
+	added := []Line{
+		{Content: "#!/usr/bin/env bash", LineNumber: 1},
+		{Content: "set -euo pipefail", LineNumber: 2},
+		{Content: "", LineNumber: 3},
+		{Content: "export CLAUDE_TEMPLATE=\"${CLAUDE_TEMPLATE}\"", LineNumber: 4},
+		{Content: "export SETTINGS_TEMPLATE=\"${SETTINGS_TEMPLATE}\"", LineNumber: 5},
+		{Content: "", LineNumber: 6},
+		{Content: "# Source .env files if they exist (for API key auth)", LineNumber: 7},
+		{Content: "[ -f .env ] && source .env", LineNumber: 8},
+		{Content: "if [[ ! -d \".beads\" && \"${BD_SKIP_SETUP:-}\" != \"true\" ]]; then", LineNumber: 9},
+		{Content: "  echo \"Initializing beads for task tracking...\"", LineNumber: 10},
+		{Content: "  if [[ -n \"${BD_BRANCH:-}\" ]]; then", LineNumber: 11},
+		{Content: "    branch_arg=\"--branch ${BD_BRANCH}\"", LineNumber: 12},
+		{Content: "    echo \"  Using branch: ${BD_BRANCH}\"", LineNumber: 13},
+		{Content: "  fi", LineNumber: 14},
+		{Content: "fi", LineNumber: 15},
+		{Content: "${SETUP_MCP_SCRIPT}", LineNumber: 16},
+	}
+
+	for i := range removed {
+		removed[i].Normalized = normalize(removed[i].Content)
+	}
+	for i := range added {
+		added[i].Normalized = normalize(added[i].Content)
+	}
+
+	result := compareMoves(removed, added)
+
+	// Should find significant pure moves (the logic that stayed the same)
+	assert.Greater(t, result.PureMove, 5, "Should have several pure moves")
+
+	// Should find substantive changes (Nix→Bash transformations)
+	assert.Greater(t, len(result.Substantive), 0, "Should have substantive changes")
+
+	// Calculate purity
+	// Note: This extraction has many Nix→Bash transformations, so purity is lower
+	total := result.PureMove + len(result.Substantive)
+	if total > 0 {
+		purity := (result.PureMove * 100) / total
+		t.Logf("Spec example results: %d pure moves, %d substantive changes, %d%% pure",
+			result.PureMove, len(result.Substantive), purity)
+		// This specific extraction has lots of Nix→Bash syntax changes
+		assert.Greater(t, purity, 20, "Should detect some pure moves")
+	}
+
+	// Verify we detect Nix→Bash variable transformations
+	foundNixTransform := false
+	for _, diff := range result.Substantive {
+		if diff.RemovedLine.Content != "" && diff.AddedLine != nil {
+			// Check for ''${VAR} → ${VAR} transformation
+			if strings.Contains(diff.RemovedLine.Content, "''${") &&
+				strings.Contains(diff.AddedLine.Content, "${") &&
+				!strings.Contains(diff.AddedLine.Content, "''${") {
+				foundNixTransform = true
+				t.Logf("Found Nix→Bash transform:\n  - %s\n  + %s",
+					diff.RemovedLine.Content, diff.AddedLine.Content)
+			}
+		}
+	}
+
+	assert.True(t, foundNixTransform, "Should detect Nix ''${} → Bash ${} transformations")
+}
+
+// Integration test using actual git repository
+func TestIntegration_RealGitCommit(t *testing.T) {
+	repo, err := git.PlainOpen(".")
+	if err != nil {
+		t.Skipf("Skipping test: %v", err)
+		return
+	}
+
+	removed, err := getRemovedLines(repo, "e7c7b8a", "test_source.txt")
+	if err != nil {
+		t.Skipf("Skipping integration test: %v", err)
+		return
+	}
+
+	added, err := getAddedLines(repo, "e7c7b8a", "test_dest.txt")
+	if err != nil {
+		t.Skipf("Skipping integration test: %v", err)
+		return
+	}
+
+	if len(removed) == 0 && len(added) == 0 {
+		t.Skip("No changes found in test commit - test environment may have changed")
+		return
+	}
+
+	for i := range removed {
+		removed[i].Normalized = normalize(removed[i].Content)
+	}
+	for i := range added {
+		added[i].Normalized = normalize(added[i].Content)
+	}
+
+	result := compareMoves(removed, added)
+
+	assert.Greater(t, result.PureMove, 0, "Should have some pure moves")
+	assert.Greater(t, len(result.Substantive), 0, "Should have some substantive changes")
+
+	// The test extraction should be mostly pure (function body is identical)
+	total := result.PureMove + len(result.Substantive)
+	if total > 0 {
+		purity := (result.PureMove * 100) / total
+		assert.Greater(t, purity, 50, "Extraction should be more than 50%% pure")
+		t.Logf("Integration test results: %d pure moves, %d substantive changes, %d%% pure",
+			result.PureMove, len(result.Substantive), purity)
+	}
+}

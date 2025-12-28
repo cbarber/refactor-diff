@@ -1,0 +1,10 @@
+#!/bin/bash
+# Another test file
+
+function greet() {
+    echo "Hello, $1"
+}
+
+function farewell() {
+    echo "Goodbye, $1"
+}

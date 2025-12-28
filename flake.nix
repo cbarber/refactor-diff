@@ -32,6 +32,18 @@
         go = final."go_1_${toString goVersion}";
       };
 
+      packages = forEachSupportedSystem (
+        { pkgs }:
+        {
+          default = pkgs.buildGoModule {
+            pname = "refactor-diff";
+            version = "0.1.0";
+            src = ./.;
+            vendorHash = null;
+          };
+        }
+      );
+
       devShells = forEachSupportedSystem (
         { pkgs }:
         {
