@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Extracted function
+function hello() {
+    echo "Hello World"
+    local var="test"
+    if [[ -n "${var}" ]]; then
+        echo "Variable is set"
+    fi
+}

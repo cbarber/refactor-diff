@@ -1,14 +1,6 @@
 #!/bin/bash
 # This is a test file
 
-function hello() {
-    echo "Hello World"
-    local var="test"
-    if [[ -n "${var}" ]]; then
-        echo "Variable is set"
-    fi
-}
-
 function goodbye() {
     echo "Goodbye"
 }
