@@ -813,72 +813,118 @@ func compareMoves(removed, added []Line) DiffResult {
 	matcher := difflib.NewMatcher(removedStrs, addedStrs)
 	opcodes := matcher.GetOpCodes()
 
-	// Process opcodes to build result
+	// First pass: collect all removed/added lines that SequenceMatcher didn't pair
+	var unmatchedRemoved []int
+	var unmatchedAdded []int
+
 	for _, op := range opcodes {
 		switch op.Tag {
 		case 'e': // equal - pure move
 			count := op.I2 - op.I1
 			result.PureMove += count
 
-		case 'r': // replace - substantive changes (paired lines)
-			// Within a replace block, use word similarity to find best pairings
+		case 'r': // replace block - check for exact matches first
 			usedAdded := make(map[int]bool)
+			usedRemoved := make(map[int]bool)
 
-			// For each removed line, find best matching added line
+			// Find exact matches within replace block (reordered code)
 			for i := op.I1; i < op.I2; i++ {
-				bestMatch := -1
-				bestScore := 0
-
-				remWords := strings.Fields(removed[i].Normalized)
 				for j := op.J1; j < op.J2; j++ {
 					if usedAdded[j] {
 						continue
 					}
-
-					addWords := strings.Fields(added[j].Normalized)
-					score := countCommonWords(remWords, addWords)
-
-					if score > bestScore {
-						bestScore = score
-						bestMatch = j
+					if removed[i].Normalized == added[j].Normalized {
+						result.PureMove++
+						usedAdded[j] = true
+						usedRemoved[i] = true
+						break
 					}
 				}
-
-				diff := Difference{RemovedLine: removed[i]}
-				if bestMatch >= 0 && bestScore > 0 {
-					addedLine := added[bestMatch]
-					diff.AddedLine = &addedLine
-					usedAdded[bestMatch] = true
-				}
-
-				result.Substantive = append(result.Substantive, diff)
 			}
 
-			// Handle unmatched added lines in this block
+			// Collect unmatched lines from this block
+			for i := op.I1; i < op.I2; i++ {
+				if !usedRemoved[i] {
+					unmatchedRemoved = append(unmatchedRemoved, i)
+				}
+			}
 			for j := op.J1; j < op.J2; j++ {
 				if !usedAdded[j] {
-					result.Substantive = append(result.Substantive, Difference{
-						RemovedLine: Line{Content: "", LineNumber: 0},
-						AddedLine:   &added[j],
-					})
+					unmatchedAdded = append(unmatchedAdded, j)
 				}
 			}
 
-		case 'd': // delete - removed lines with no match
+		case 'd': // delete - collect for matching
 			for i := op.I1; i < op.I2; i++ {
-				result.Substantive = append(result.Substantive, Difference{
-					RemovedLine: removed[i],
-					AddedLine:   nil,
-				})
+				unmatchedRemoved = append(unmatchedRemoved, i)
 			}
 
-		case 'i': // insert - added lines with no match
+		case 'i': // insert - collect for matching
 			for j := op.J1; j < op.J2; j++ {
-				result.Substantive = append(result.Substantive, Difference{
-					RemovedLine: Line{Content: "", LineNumber: 0},
-					AddedLine:   &added[j],
-				})
+				unmatchedAdded = append(unmatchedAdded, j)
 			}
+		}
+	}
+
+	// Second pass: check unmatched deletes/inserts for exact matches (reordered code)
+	usedAdded := make(map[int]bool)
+	usedRemoved := make(map[int]bool)
+
+	for _, i := range unmatchedRemoved {
+		for _, j := range unmatchedAdded {
+			if usedAdded[j] {
+				continue
+			}
+			if removed[i].Normalized == added[j].Normalized {
+				result.PureMove++
+				usedAdded[j] = true
+				usedRemoved[i] = true
+				break
+			}
+		}
+	}
+
+	// Third pass: pair remaining unmatched lines using word similarity
+	for _, i := range unmatchedRemoved {
+		if usedRemoved[i] {
+			continue
+		}
+
+		bestMatch := -1
+		bestScore := 0
+
+		remWords := strings.Fields(removed[i].Normalized)
+		for _, j := range unmatchedAdded {
+			if usedAdded[j] {
+				continue
+			}
+
+			addWords := strings.Fields(added[j].Normalized)
+			score := countCommonWords(remWords, addWords)
+
+			if score > bestScore {
+				bestScore = score
+				bestMatch = j
+			}
+		}
+
+		diff := Difference{RemovedLine: removed[i]}
+		if bestMatch >= 0 && bestScore > 0 {
+			addedLine := added[bestMatch]
+			diff.AddedLine = &addedLine
+			usedAdded[bestMatch] = true
+		}
+
+		result.Substantive = append(result.Substantive, diff)
+	}
+
+	// Handle unmatched added lines
+	for _, j := range unmatchedAdded {
+		if !usedAdded[j] {
+			result.Substantive = append(result.Substantive, Difference{
+				RemovedLine: Line{Content: "", LineNumber: 0},
+				AddedLine:   &added[j],
+			})
 		}
 	}
 

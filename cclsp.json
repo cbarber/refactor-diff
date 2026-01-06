@@ -1,0 +1,15 @@
+{
+  "servers": [
+    {
+      "extensions": ["nix"],
+      "command": ["nil"],
+      "rootDir": "."
+    }
+,
+    {
+      "extensions": ["go"],
+      "command": ["gopls", "serve"],
+      "rootDir": "."
+    }
+  ]
+}
