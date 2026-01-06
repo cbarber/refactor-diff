@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-git/go-git/v5"
@@ -86,6 +88,29 @@ type FilePair struct {
 	Dest   string
 }
 
+func openRepository() (*git.Repository, error) {
+	// Use --git-common-dir to support worktrees
+	// In worktrees, this returns the main repo's .git directory where objects live
+	cmd := exec.Command("git", "rev-parse", "--git-common-dir")
+	output, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("not a git repository")
+	}
+
+	gitCommonDir := strings.TrimSpace(string(output))
+	absGitCommonDir, err := filepath.Abs(gitCommonDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve git directory: %w", err)
+	}
+
+	repo, err := git.PlainOpen(filepath.Dir(absGitCommonDir))
+	if err != nil {
+		return nil, fmt.Errorf("failed to open repository: %w", err)
+	}
+
+	return repo, nil
+}
+
 func main() {
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s <commit> [source-file dest-file]\n", os.Args[0])
@@ -108,7 +133,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	repo, err := git.PlainOpen(".")
+	repo, err := openRepository()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error opening git repository: %v\n", err)
 		os.Exit(1)
@@ -214,36 +239,65 @@ func detectFilePairs(repo *git.Repository, commit string) ([]FilePair, error) {
 		})
 	}
 
-	// Strategy 1: Pair modified files with new files in the same directory
-	var pairs []FilePair
-	seenDirs := make(map[string]bool)
+	type fileWithStats struct {
+		path         string
+		status       string
+		addedLines   int
+		removedLines int
+	}
 
+	var filesWithStats []fileWithStats
 	for _, f := range files {
-		if f.status != "M" {
+		removedLines, _ := countLineChanges(repo, commit, f.path, "-")
+		addedLines, _ := countLineChanges(repo, commit, f.path, "+")
+
+		filesWithStats = append(filesWithStats, fileWithStats{
+			path:         f.path,
+			status:       f.status,
+			addedLines:   addedLines,
+			removedLines: removedLines,
+		})
+	}
+
+	var pairs []FilePair
+	usedAdded := make(map[string]bool)
+
+	for _, source := range filesWithStats {
+		if source.status != "M" || source.removedLines < 2 {
 			continue
 		}
 
-		dir := getDir(f.path)
-		if seenDirs[dir] {
-			continue
-		}
+		var bestMatch *fileWithStats
+		bestScore := 0.0
 
-		// Look for added files in the same directory
-		for _, other := range files {
-			if other.status == "A" && getDir(other.path) == dir {
-				// Check if the modified file has removals and added file has additions
-				hasRemovals, _ := hasLineChanges(repo, commit, f.path, "-")
-				hasAdditions, _ := hasLineChanges(repo, commit, other.path, "+")
-
-				if hasRemovals && hasAdditions {
-					pairs = append(pairs, FilePair{
-						Source: f.path,
-						Dest:   other.path,
-					})
-					seenDirs[dir] = true
-					break
-				}
+		for i, dest := range filesWithStats {
+			if dest.status != "A" || usedAdded[dest.path] || dest.addedLines < 2 {
+				continue
 			}
+
+			minLines := source.removedLines
+			if dest.addedLines < minLines {
+				minLines = dest.addedLines
+			}
+			maxLines := source.removedLines
+			if dest.addedLines > maxLines {
+				maxLines = dest.addedLines
+			}
+
+			score := float64(minLines) / float64(maxLines)
+
+			if score > bestScore && score > 0.3 {
+				bestScore = score
+				bestMatch = &filesWithStats[i]
+			}
+		}
+
+		if bestMatch != nil {
+			pairs = append(pairs, FilePair{
+				Source: source.path,
+				Dest:   bestMatch.path,
+			})
+			usedAdded[bestMatch.path] = true
 		}
 	}
 
@@ -264,6 +318,14 @@ func hasLineChanges(repo *git.Repository, commit, file, prefix string) (bool, er
 		return false, err
 	}
 	return len(lines) > 0, nil
+}
+
+func countLineChanges(repo *git.Repository, commit, file, prefix string) (int, error) {
+	lines, err := extractDiffLines(repo, commit, file, prefix)
+	if err != nil {
+		return 0, nil
+	}
+	return len(lines), nil
 }
 
 func analyzeFilePair(repo *git.Repository, commit, sourceFile, destFile string) {

@@ -460,7 +460,7 @@ func TestDetectFilePairs_InMemory(t *testing.T) {
 			expectedPairs: []FilePair{},
 		},
 		{
-			name: "different directories - no pairing",
+			name: "different directories - cross-directory pairing",
 			setup: func(t *testing.T, repo *git.Repository) string {
 				commitFile(t, repo, "src/main.go", "package main\n\nfunc old() {}\n")
 
@@ -495,7 +495,9 @@ func TestDetectFilePairs_InMemory(t *testing.T) {
 
 				return hash.String()
 			},
-			expectedPairs: []FilePair{},
+			expectedPairs: []FilePair{
+				{Source: "src/main.go", Dest: "lib/utils.go"},
+			},
 		},
 	}
 
