@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/go-git/go-git/v5"
@@ -25,6 +26,8 @@ const (
 )
 
 var noColor bool
+var diffFile string
+var matchStats bool
 
 func colorize(text, color string) string {
 	if noColor {
@@ -114,19 +117,45 @@ func openRepository() (*git.Repository, error) {
 func main() {
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s <commit> [source-file dest-file]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "       %s --diff-file <file>\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "\nShows substantive differences when code is moved between files.\n")
 		fmt.Fprintf(os.Stderr, "\nModes:\n")
 		fmt.Fprintf(os.Stderr, "  Auto-detect:  %s <commit>\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  Explicit:     %s <commit> <source-file> <dest-file>\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  Diff file:    %s --diff-file <file>\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  %s 701ad61\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  %s 6f9a875 agents/claude-code/default.nix agents/claude-code/setup-shell.sh\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s --diff-file example.diff\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "\nFlags:\n")
 		flag.PrintDefaults()
 	}
 
 	flag.BoolVar(&noColor, "no-color", false, "Disable color output")
+	flag.StringVar(&diffFile, "diff-file", "", "Parse a git diff file instead of using git repo")
+	flag.BoolVar(&matchStats, "match-stats", false, "Show debug statistics about file matching")
 	flag.Parse()
+
+	if diffFile != "" {
+		pairs, err := detectFilePairsFromDiff(diffFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error parsing diff file: %v\n", err)
+			os.Exit(1)
+		}
+
+		if len(pairs) == 0 {
+			fmt.Fprintf(os.Stderr, "No file pairs detected in diff file\n")
+			os.Exit(1)
+		}
+
+		for i, pair := range pairs {
+			if i > 0 {
+				fmt.Println("\n" + strings.Repeat("=", 80) + "\n")
+			}
+			analyzeFilePairFromDiff(diffFile, pair.Source, pair.Dest)
+		}
+		return
+	}
 
 	if flag.NArg() != 1 && flag.NArg() != 3 {
 		flag.Usage()
@@ -186,6 +215,271 @@ func resolveCommit(repo *git.Repository, commitRef string) (*object.Commit, erro
 	return commitObj, nil
 }
 
+func detectFilePairsFromDiff(diffPath string) ([]FilePair, error) {
+	content, err := os.ReadFile(diffPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read diff file: %w", err)
+	}
+
+	type fileWithDiff struct {
+		path         string
+		status       string
+		removedLines []Line
+		addedLines   []Line
+	}
+
+	filesWithDiffs := make(map[string]*fileWithDiff)
+
+	var currentFile string
+	var currentStatus string
+	lineNum := 0
+	inHunk := false
+
+	scanner := bufio.NewScanner(strings.NewReader(string(content)))
+	for scanner.Scan() {
+		line := scanner.Text()
+
+		if strings.HasPrefix(line, "diff --git") {
+			inHunk = false
+			currentFile = ""
+			currentStatus = ""
+			continue
+		}
+
+		if strings.HasPrefix(line, "--- ") {
+			path := strings.TrimPrefix(line, "--- ")
+			if strings.HasPrefix(path, "a/") {
+				path = strings.TrimPrefix(path, "a/")
+			}
+			if path == "/dev/null" {
+				currentStatus = "A"
+			} else {
+				currentFile = path
+				currentStatus = "M"
+				if filesWithDiffs[currentFile] == nil {
+					filesWithDiffs[currentFile] = &fileWithDiff{
+						path:   currentFile,
+						status: currentStatus,
+					}
+				}
+			}
+			continue
+		}
+
+		if strings.HasPrefix(line, "+++ ") {
+			path := strings.TrimPrefix(line, "+++ ")
+			if strings.HasPrefix(path, "b/") {
+				path = strings.TrimPrefix(path, "b/")
+			}
+			if path != "/dev/null" {
+				if currentStatus == "A" {
+					currentFile = path
+					filesWithDiffs[currentFile] = &fileWithDiff{
+						path:   currentFile,
+						status: "A",
+					}
+				} else if filesWithDiffs[currentFile] != nil {
+					filesWithDiffs[currentFile].status = currentStatus
+				}
+			}
+			continue
+		}
+
+		if strings.HasPrefix(line, "@@") {
+			inHunk = true
+			lineNum = 0
+			continue
+		}
+
+		if !inHunk || currentFile == "" {
+			continue
+		}
+
+		if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+			lineNum++
+			content := strings.TrimPrefix(line, "-")
+			normalized := normalize(content)
+			filesWithDiffs[currentFile].removedLines = append(
+				filesWithDiffs[currentFile].removedLines,
+				Line{Content: content, LineNumber: lineNum, Normalized: normalized},
+			)
+		} else if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+			lineNum++
+			content := strings.TrimPrefix(line, "+")
+			normalized := normalize(content)
+			filesWithDiffs[currentFile].addedLines = append(
+				filesWithDiffs[currentFile].addedLines,
+				Line{Content: content, LineNumber: lineNum, Normalized: normalized},
+			)
+		}
+	}
+
+	lineToAddedFiles := make(map[string][]string)
+	for _, f := range filesWithDiffs {
+		if f.status != "A" {
+			continue
+		}
+		uniqueLines := make(map[string]bool)
+		for _, line := range f.addedLines {
+			if line.Normalized != "" && len(line.Normalized) > 2 {
+				uniqueLines[line.Normalized] = true
+			}
+		}
+		for lineNorm := range uniqueLines {
+			lineToAddedFiles[lineNorm] = append(lineToAddedFiles[lineNorm], f.path)
+		}
+	}
+
+	var modifiedFiles []*fileWithDiff
+	for filepath, f := range filesWithDiffs {
+		if f.status == "M" && len(f.removedLines) >= 2 {
+			modifiedFiles = append(modifiedFiles, filesWithDiffs[filepath])
+		}
+	}
+
+	sort.Slice(modifiedFiles, func(i, j int) bool {
+		return len(modifiedFiles[i].removedLines) > len(modifiedFiles[j].removedLines)
+	})
+
+	var pairs []FilePair
+	usedAdded := make(map[string]bool)
+
+	for _, source := range modifiedFiles {
+		uniqueRemovedLines := make(map[string]bool)
+		for _, line := range source.removedLines {
+			if line.Normalized != "" && len(line.Normalized) > 2 {
+				uniqueRemovedLines[line.Normalized] = true
+			}
+		}
+
+		matchCounts := make(map[string]int)
+		for lineNorm := range uniqueRemovedLines {
+			addedFiles := lineToAddedFiles[lineNorm]
+			for _, destPath := range addedFiles {
+				if !usedAdded[destPath] {
+					matchCounts[destPath]++
+				}
+			}
+		}
+
+		var bestMatch string
+		bestCount := 0
+		for destPath, count := range matchCounts {
+			if count > bestCount {
+				bestCount = count
+				bestMatch = destPath
+			}
+		}
+
+		if matchStats && len(matchCounts) > 0 {
+			fmt.Fprintf(os.Stderr, "\n%s (%d removed lines, %d unique):\n", source.path, len(source.removedLines), len(uniqueRemovedLines))
+			for destPath, count := range matchCounts {
+				fmt.Fprintf(os.Stderr, "  %3d matches -> %s\n", count, destPath)
+			}
+		}
+
+		minMatchThreshold := len(uniqueRemovedLines) / 3
+		if minMatchThreshold < 1 {
+			minMatchThreshold = 1
+		}
+
+		if bestCount >= minMatchThreshold && bestCount >= 1 {
+			if matchStats {
+				fmt.Fprintf(os.Stderr, "  SELECTED: %s (threshold: %d)\n", bestMatch, minMatchThreshold)
+			}
+			pairs = append(pairs, FilePair{
+				Source: source.path,
+				Dest:   bestMatch,
+			})
+			usedAdded[bestMatch] = true
+		} else if matchStats {
+			fmt.Fprintf(os.Stderr, "  NO MATCH (best: %d, threshold: %d)\n", bestCount, minMatchThreshold)
+		}
+	}
+
+	return pairs, nil
+}
+
+func analyzeFilePairFromDiff(diffPath string, sourceFile, destFile string) {
+	content, err := os.ReadFile(diffPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error reading diff file: %v\n", err)
+		os.Exit(1)
+	}
+
+	removed := extractLinesFromDiff(string(content), sourceFile, "-")
+	added := extractLinesFromDiff(string(content), destFile, "+")
+
+	for i := range removed {
+		removed[i].Normalized = normalize(removed[i].Content)
+	}
+	for i := range added {
+		added[i].Normalized = normalize(added[i].Content)
+	}
+
+	result := compareMoves(removed, added)
+	printResults(sourceFile, destFile, result)
+}
+
+func extractLinesFromDiff(content, targetFile, prefix string) []Line {
+	var lines []Line
+	var currentFile string
+	lineNum := 0
+	inHunk := false
+	inTarget := false
+
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	for scanner.Scan() {
+		line := scanner.Text()
+
+		if strings.HasPrefix(line, "--- ") {
+			path := strings.TrimPrefix(line, "--- a/")
+			if path == targetFile {
+				currentFile = path
+				inTarget = true
+			} else {
+				inTarget = false
+			}
+			inHunk = false
+			continue
+		}
+
+		if strings.HasPrefix(line, "+++ ") {
+			path := strings.TrimPrefix(line, "+++ b/")
+			if path == targetFile {
+				currentFile = path
+				inTarget = true
+			} else if inTarget {
+				inTarget = (currentFile == targetFile)
+			}
+			continue
+		}
+
+		if strings.HasPrefix(line, "@@") {
+			if inTarget {
+				inHunk = true
+				lineNum = 0
+			}
+			continue
+		}
+
+		if !inHunk || !inTarget {
+			continue
+		}
+
+		if strings.HasPrefix(line, prefix) && !strings.HasPrefix(line, "---") && !strings.HasPrefix(line, "+++") {
+			lineNum++
+			content := strings.TrimPrefix(line, prefix)
+			lines = append(lines, Line{
+				Content:    content,
+				LineNumber: lineNum,
+			})
+		}
+	}
+
+	return lines
+}
+
 func detectFilePairs(repo *git.Repository, commit string) ([]FilePair, error) {
 	commitObj, err := resolveCommit(repo, commit)
 	if err != nil {
@@ -239,65 +533,113 @@ func detectFilePairs(repo *git.Repository, commit string) ([]FilePair, error) {
 		})
 	}
 
-	type fileWithStats struct {
+	type fileWithDiff struct {
 		path         string
 		status       string
-		addedLines   int
-		removedLines int
+		removedLines []Line
+		addedLines   []Line
 	}
 
-	var filesWithStats []fileWithStats
+	var filesWithDiffs []fileWithDiff
 	for _, f := range files {
-		removedLines, _ := countLineChanges(repo, commit, f.path, "-")
-		addedLines, _ := countLineChanges(repo, commit, f.path, "+")
+		removedLines, _ := extractDiffLines(repo, commit, f.path, "-")
+		addedLines, _ := extractDiffLines(repo, commit, f.path, "+")
 
-		filesWithStats = append(filesWithStats, fileWithStats{
+		for i := range removedLines {
+			removedLines[i].Normalized = normalize(removedLines[i].Content)
+		}
+		for i := range addedLines {
+			addedLines[i].Normalized = normalize(addedLines[i].Content)
+		}
+
+		filesWithDiffs = append(filesWithDiffs, fileWithDiff{
 			path:         f.path,
 			status:       f.status,
-			addedLines:   addedLines,
 			removedLines: removedLines,
+			addedLines:   addedLines,
 		})
 	}
+
+	lineToAddedFiles := make(map[string][]string)
+	for _, f := range filesWithDiffs {
+		if f.status != "A" {
+			continue
+		}
+		uniqueLines := make(map[string]bool)
+		for _, line := range f.addedLines {
+			if line.Normalized != "" && len(line.Normalized) > 2 {
+				uniqueLines[line.Normalized] = true
+			}
+		}
+		for lineNorm := range uniqueLines {
+			lineToAddedFiles[lineNorm] = append(lineToAddedFiles[lineNorm], f.path)
+		}
+	}
+
+	var modifiedFiles []fileWithDiff
+	for _, f := range filesWithDiffs {
+		if f.status == "M" && len(f.removedLines) >= 2 {
+			modifiedFiles = append(modifiedFiles, f)
+		}
+	}
+
+	sort.Slice(modifiedFiles, func(i, j int) bool {
+		return len(modifiedFiles[i].removedLines) > len(modifiedFiles[j].removedLines)
+	})
 
 	var pairs []FilePair
 	usedAdded := make(map[string]bool)
 
-	for _, source := range filesWithStats {
-		if source.status != "M" || source.removedLines < 2 {
-			continue
-		}
-
-		var bestMatch *fileWithStats
-		bestScore := 0.0
-
-		for i, dest := range filesWithStats {
-			if dest.status != "A" || usedAdded[dest.path] || dest.addedLines < 2 {
-				continue
-			}
-
-			minLines := source.removedLines
-			if dest.addedLines < minLines {
-				minLines = dest.addedLines
-			}
-			maxLines := source.removedLines
-			if dest.addedLines > maxLines {
-				maxLines = dest.addedLines
-			}
-
-			score := float64(minLines) / float64(maxLines)
-
-			if score > bestScore && score > 0.3 {
-				bestScore = score
-				bestMatch = &filesWithStats[i]
+	for _, source := range modifiedFiles {
+		uniqueRemovedLines := make(map[string]bool)
+		for _, line := range source.removedLines {
+			if line.Normalized != "" && len(line.Normalized) > 2 {
+				uniqueRemovedLines[line.Normalized] = true
 			}
 		}
 
-		if bestMatch != nil {
+		matchCounts := make(map[string]int)
+		for lineNorm := range uniqueRemovedLines {
+			addedFiles := lineToAddedFiles[lineNorm]
+			for _, destPath := range addedFiles {
+				if !usedAdded[destPath] {
+					matchCounts[destPath]++
+				}
+			}
+		}
+
+		var bestMatch string
+		bestCount := 0
+		for destPath, count := range matchCounts {
+			if count > bestCount {
+				bestCount = count
+				bestMatch = destPath
+			}
+		}
+
+		if matchStats && len(matchCounts) > 0 {
+			fmt.Fprintf(os.Stderr, "\n%s (%d removed lines, %d unique):\n", source.path, len(source.removedLines), len(uniqueRemovedLines))
+			for destPath, count := range matchCounts {
+				fmt.Fprintf(os.Stderr, "  %3d matches -> %s\n", count, destPath)
+			}
+		}
+
+		minMatchThreshold := len(uniqueRemovedLines) / 3
+		if minMatchThreshold < 1 {
+			minMatchThreshold = 1
+		}
+
+		if bestCount >= minMatchThreshold && bestCount >= 1 {
+			if matchStats {
+				fmt.Fprintf(os.Stderr, "  SELECTED: %s (threshold: %d)\n", bestMatch, minMatchThreshold)
+			}
 			pairs = append(pairs, FilePair{
 				Source: source.path,
-				Dest:   bestMatch.path,
+				Dest:   bestMatch,
 			})
-			usedAdded[bestMatch.path] = true
+			usedAdded[bestMatch] = true
+		} else if matchStats {
+			fmt.Fprintf(os.Stderr, "  NO MATCH (best: %d, threshold: %d)\n", bestCount, minMatchThreshold)
 		}
 	}
 
