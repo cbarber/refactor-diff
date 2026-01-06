@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/pmezard/go-difflib/difflib"
 )
 
 const (
@@ -797,67 +798,87 @@ func compareMoves(removed, added []Line) DiffResult {
 		Added:   added,
 	}
 
-	usedAdded := make(map[int]bool)
-
-	// For each removed line, try to find a matching added line
-	for _, rem := range removed {
-		matched := false
-
-		// Try to find exact match after normalization
-		for i, add := range added {
-			if usedAdded[i] {
-				continue
-			}
-
-			if rem.Normalized == add.Normalized {
-				// Pure move - lines are identical after normalization
-				result.PureMove++
-				usedAdded[i] = true
-				matched = true
-				break
-			}
-		}
-
-		// If no match, this is a substantive change
-		if !matched {
-			// Try to find best partial match for context
-			bestMatch := -1
-			bestScore := 0
-
-			for i, add := range added {
-				if usedAdded[i] {
-					continue
-				}
-
-				// Simple similarity: count matching words
-				remWords := strings.Fields(rem.Normalized)
-				addWords := strings.Fields(add.Normalized)
-				score := countCommonWords(remWords, addWords)
-
-				if score > bestScore {
-					bestScore = score
-					bestMatch = i
-				}
-			}
-
-			diff := Difference{RemovedLine: rem}
-			if bestMatch >= 0 && bestScore > 0 {
-				addLine := added[bestMatch]
-				diff.AddedLine = &addLine
-				usedAdded[bestMatch] = true
-			}
-
-			result.Substantive = append(result.Substantive, diff)
-		}
+	// Convert lines to normalized strings for sequence matching
+	removedStrs := make([]string, len(removed))
+	for i, line := range removed {
+		removedStrs[i] = line.Normalized
 	}
 
-	// Handle added lines that weren't matched to any removed line
-	for i, add := range added {
-		if !usedAdded[i] {
-			result.Substantive = append(result.Substantive, Difference{
-				RemovedLine: Line{Content: "", LineNumber: 0},
-				AddedLine:   &add,
-			})
+	addedStrs := make([]string, len(added))
+	for i, line := range added {
+		addedStrs[i] = line.Normalized
+	}
+
+	// Use SequenceMatcher to get proper alignment
+	matcher := difflib.NewMatcher(removedStrs, addedStrs)
+	opcodes := matcher.GetOpCodes()
+
+	// Process opcodes to build result
+	for _, op := range opcodes {
+		switch op.Tag {
+		case 'e': // equal - pure move
+			count := op.I2 - op.I1
+			result.PureMove += count
+
+		case 'r': // replace - substantive changes (paired lines)
+			// Within a replace block, use word similarity to find best pairings
+			usedAdded := make(map[int]bool)
+
+			// For each removed line, find best matching added line
+			for i := op.I1; i < op.I2; i++ {
+				bestMatch := -1
+				bestScore := 0
+
+				remWords := strings.Fields(removed[i].Normalized)
+				for j := op.J1; j < op.J2; j++ {
+					if usedAdded[j] {
+						continue
+					}
+
+					addWords := strings.Fields(added[j].Normalized)
+					score := countCommonWords(remWords, addWords)
+
+					if score > bestScore {
+						bestScore = score
+						bestMatch = j
+					}
+				}
+
+				diff := Difference{RemovedLine: removed[i]}
+				if bestMatch >= 0 && bestScore > 0 {
+					addedLine := added[bestMatch]
+					diff.AddedLine = &addedLine
+					usedAdded[bestMatch] = true
+				}
+
+				result.Substantive = append(result.Substantive, diff)
+			}
+
+			// Handle unmatched added lines in this block
+			for j := op.J1; j < op.J2; j++ {
+				if !usedAdded[j] {
+					result.Substantive = append(result.Substantive, Difference{
+						RemovedLine: Line{Content: "", LineNumber: 0},
+						AddedLine:   &added[j],
+					})
+				}
+			}
+
+		case 'd': // delete - removed lines with no match
+			for i := op.I1; i < op.I2; i++ {
+				result.Substantive = append(result.Substantive, Difference{
+					RemovedLine: removed[i],
+					AddedLine:   nil,
+				})
+			}
+
+		case 'i': // insert - added lines with no match
+			for j := op.J1; j < op.J2; j++ {
+				result.Substantive = append(result.Substantive, Difference{
+					RemovedLine: Line{Content: "", LineNumber: 0},
+					AddedLine:   &added[j],
+				})
+			}
 		}
 	}
 

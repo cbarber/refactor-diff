@@ -521,6 +521,56 @@ func TestDetectFilePairs_InMemory(t *testing.T) {
 	}
 }
 
+func TestCompareMoves_GreedyMisalignment(t *testing.T) {
+	// This demonstrates where greedy word-matching fails
+	// Lines with overlapping words get incorrectly paired
+	removed := []Line{
+		{Content: "jobInsertResult, err := h.RiverClient.Insert(ctx, RefreshBalancesArgs{", LineNumber: 1, Normalized: "jobInsertResult, err := h.RiverClient.Insert(ctx, RefreshBalancesArgs{"},
+		{Content: "if job.Kind != (RefreshBalancesArgs{}).Kind() {", LineNumber: 2, Normalized: "if job.Kind != (RefreshBalancesArgs{}).Kind() {"},
+		{Content: "var args RefreshBalancesArgs", LineNumber: 3, Normalized: "var args RefreshBalancesArgs"},
+		{Content: "type RefreshBalancesArgs struct {", LineNumber: 4, Normalized: "type RefreshBalancesArgs struct {"},
+		{Content: "	UserID string `json:\"userId\"`", LineNumber: 5, Normalized: "UserID string `json:\"userId\"`"},
+	}
+
+	added := []Line{
+		{Content: "if err := river.RecordOutput(ctx, outputMap); err != nil {", LineNumber: 1, Normalized: "if err := river.RecordOutput(ctx, outputMap); err != nil {"},
+		{Content: "	if err != nil {", LineNumber: 2, Normalized: "if err != nil {"},
+		{Content: "type RefreshBalancesArgs struct {", LineNumber: 3, Normalized: "type RefreshBalancesArgs struct {"},
+		{Content: "	ID string `json:\"id\"`", LineNumber: 4, Normalized: "ID string `json:\"id\"`"},
+		{Content: "	UserID string `json:\"userId\"`", LineNumber: 5, Normalized: "UserID string `json:\"userId\"`"},
+	}
+
+	result := compareMoves(removed, added)
+
+	t.Logf("Current greedy result: PureMove: %d, Substantive: %d", result.PureMove, len(result.Substantive))
+	for i, sub := range result.Substantive {
+		removedLine := sub.RemovedLine.Content
+		addedLine := ""
+		if sub.AddedLine != nil {
+			addedLine = sub.AddedLine.Content
+		}
+		t.Logf("  Substantive[%d]:\n    -%s\n    +%s", i, removedLine, addedLine)
+	}
+
+	// With greedy word matching, the first removed line might incorrectly
+	// pair with an added line that shares words like "err", "ctx", etc.
+	// Expected correct alignment:
+	// - Line 4 (removed) should match Line 3 (added): type RefreshBalancesArgs struct { → PURE
+	// - Line 5 (removed) should match Line 5 (added): UserID field → PURE
+	// The other removed lines have no good matches
+
+	// Check that type declaration line is recognized as pure move
+	assert.Equal(t, 2, result.PureMove, "Should have 2 pure moves (type declaration and UserID field)")
+
+	// With SequenceMatcher, we should get better alignment:
+	// 3 deleted lines (no match in added): jobInsertResult, if job.Kind, var args
+	// 1 insertion (ID field)
+	// Total: 4 substantive changes
+	assert.Equal(t, 4, len(result.Substantive), "Should have 4 substantive changes with proper alignment")
+
+	t.Logf("SequenceMatcher provides better alignment than greedy word matching")
+}
+
 func TestDetectFilePairs_DeduplicateLines(t *testing.T) {
 	repo := createTestRepo(t)
 
