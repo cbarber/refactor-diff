@@ -521,6 +521,101 @@ func TestDetectFilePairs_InMemory(t *testing.T) {
 	}
 }
 
+func TestDetectFilePairs_DeduplicateLines(t *testing.T) {
+	repo := createTestRepo(t)
+
+	commitFile(t, repo, "src/handler.go", `package main
+
+func process() {
+	if err != nil {
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	doSpecificWork()
+	if err != nil {
+		return err
+	}
+}
+`)
+
+	w, err := repo.Worktree()
+	require.NoError(t, err)
+
+	file, err := w.Filesystem.Create("src/handler.go")
+	require.NoError(t, err)
+	_, err = file.Write([]byte(`package main
+
+func process() {
+	if err != nil {
+		return err
+	}
+}
+`))
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+
+	workerA, err := w.Filesystem.Create("src/worker_a.go")
+	require.NoError(t, err)
+	_, err = workerA.Write([]byte(`package main
+
+func workA() {
+	doSpecificWork()
+	if err != nil {
+		return err
+	}
+}
+`))
+	require.NoError(t, err)
+	require.NoError(t, workerA.Close())
+
+	workerB, err := w.Filesystem.Create("src/worker_b.go")
+	require.NoError(t, err)
+	_, err = workerB.Write([]byte(`package main
+
+func workB() {
+	if err != nil {
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if err != nil {
+		return err
+	}
+}
+`))
+	require.NoError(t, err)
+	require.NoError(t, workerB.Close())
+
+	_, err = w.Add("src/handler.go")
+	require.NoError(t, err)
+	_, err = w.Add("src/worker_a.go")
+	require.NoError(t, err)
+	_, err = w.Add("src/worker_b.go")
+	require.NoError(t, err)
+
+	hash, err := w.Commit("refactor: extract workers", &git.CommitOptions{
+		Author: &object.Signature{
+			Name:  "Test",
+			Email: "test@example.com",
+			When:  time.Now(),
+		},
+	})
+	require.NoError(t, err)
+
+	pairs, err := detectFilePairs(repo, hash.String())
+	require.NoError(t, err)
+
+	require.Equal(t, 1, len(pairs), "Should detect exactly one pair")
+	assert.Equal(t, "src/handler.go", pairs[0].Source, "Should match handler")
+	assert.Equal(t, "src/worker_a.go", pairs[0].Dest, "Should match worker_a with unique line, not worker_b with many duplicates")
+}
+
 func TestFriendlyGitError(t *testing.T) {
 	tests := []struct {
 		name       string
