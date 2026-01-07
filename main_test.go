@@ -849,6 +849,121 @@ func TestSpec_NixToBashExtraction(t *testing.T) {
 	assert.True(t, foundNixTransform, "Should detect Nix ''${} → Bash ${} transformations")
 }
 
+func TestFuzzyMatchScore(t *testing.T) {
+	tests := []struct {
+		name      string
+		s1        string
+		s2        string
+		expected  float64
+		threshold float64 // minimum expected
+	}{
+		{
+			name:      "identical strings",
+			s1:        "client := riverpro.ClientFromContext[pgx.Tx](ctx)",
+			s2:        "client := riverpro.ClientFromContext[pgx.Tx](ctx)",
+			expected:  1.0,
+			threshold: 1.0,
+		},
+		{
+			name:      "whitespace differences only",
+			s1:        "client  :=  riverpro.ClientFromContext[pgx.Tx](ctx)",
+			s2:        "client := riverpro.ClientFromContext[pgx.Tx](ctx)",
+			expected:  1.0,
+			threshold: 1.0,
+		},
+		{
+			name:      "sql.Tx bug - high similarity with small difference",
+			s1:        "client := riverpro.ClientFromContext[pgx.Tx](ctx)",
+			s2:        "client := riverpro.ClientFromContext[*sql.Tx](ctx)",
+			expected:  0.9,
+			threshold: 0.85,
+		},
+		{
+			name:      "type rename - high similarity",
+			s1:        "export type HandlerCardAcceptor = {",
+			s2:        "export type LedgerCardAcceptor = {",
+			expected:  0.9,
+			threshold: 0.85,
+		},
+		{
+			name:      "completely different",
+			s1:        "client := riverpro.ClientFromContext[pgx.Tx](ctx)",
+			s2:        "if err != nil { return err }",
+			expected:  0.2,
+			threshold: 0.0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			score := fuzzyMatchScore(tt.s1, tt.s2)
+			t.Logf("Score: %.2f", score)
+			assert.GreaterOrEqual(t, score, tt.threshold, "Score should be at least threshold")
+			if tt.expected == 1.0 {
+				assert.Equal(t, 1.0, score, "Should be perfect match")
+			}
+		})
+	}
+}
+
+func TestFuzzyMatchLines_SqlTxBug(t *testing.T) {
+	// Real example from DreamFi commit - the sql.Tx bug
+	// Code moved from creditScoreHandler.go to creditScoreWorkers.go
+	// with pgx.Tx incorrectly changed to *sql.Tx
+
+	removed := []Line{
+		{Content: "func (w *CreditScoreEnqueueBatchWorker) Work(ctx context.Context, job *river.Job[CreditScoreEnqueueBatchJobArgs]) error {", Normalized: "func (w *CreditScoreEnqueueBatchWorker) Work(ctx context.Context, job *river.Job[CreditScoreEnqueueBatchJobArgs]) error {"},
+		{Content: "\tclient := riverpro.ClientFromContext[pgx.Tx](ctx)", Normalized: "client := riverpro.ClientFromContext[pgx.Tx](ctx)"},
+		{Content: "\treturn errtrace.Wrap(QueryOldRecordsAndEnqueue(client, ctx))", Normalized: "return errtrace.Wrap(QueryOldRecordsAndEnqueue(client, ctx))"},
+		{Content: "}", Normalized: "}"},
+		{Content: "", Normalized: ""},
+		{Content: "func QueryOldRecordsAndEnqueue(riverClient *riverpro.Client[pgx.Tx], ctx context.Context) error {", Normalized: "func QueryOldRecordsAndEnqueue(riverClient *riverpro.Client[pgx.Tx], ctx context.Context) error {"},
+		{Content: "\tlogger := logging.Logger", Normalized: "logger := logging.Logger"},
+	}
+
+	added := []Line{
+		{Content: "func (w *CreditScoreEnqueueBatchWorker) Work(ctx context.Context, job *river.Job[CreditScoreEnqueueBatchJobArgs]) error {", Normalized: "func (w *CreditScoreEnqueueBatchWorker) Work(ctx context.Context, job *river.Job[CreditScoreEnqueueBatchJobArgs]) error {"},
+		{Content: "\tclient := riverpro.ClientFromContext[*sql.Tx](ctx)", Normalized: "client := riverpro.ClientFromContext[*sql.Tx](ctx)"},
+		{Content: "\treturn errtrace.Wrap(QueryOldRecordsAndEnqueue(client, ctx))", Normalized: "return errtrace.Wrap(QueryOldRecordsAndEnqueue(client, ctx))"},
+		{Content: "}", Normalized: "}"},
+		{Content: "", Normalized: ""},
+		{Content: "func QueryOldRecordsAndEnqueue(riverClient *riverpro.Client[*sql.Tx], ctx context.Context) error {", Normalized: "func QueryOldRecordsAndEnqueue(riverClient *riverpro.Client[*sql.Tx], ctx context.Context) error {"},
+		{Content: "\tlogger := logging.Logger", Normalized: "logger := logging.Logger"},
+	}
+
+	// With 90% threshold, even the buggy lines match (93% similarity)
+	// because pgx.Tx → *sql.Tx is a small textual change
+	threshold := 0.90
+	matches, total := fuzzyMatchLines(removed, added, threshold)
+
+	t.Logf("Matched %d out of %d lines with threshold %.0f%%", matches, total, threshold*100)
+
+	// All 7 lines match at 90% threshold (bug lines are 93% similar)
+	assert.Equal(t, 7, total, "Should have 7 total lines")
+	assert.Equal(t, 7, matches, "All lines match above 90% threshold")
+
+	// Calculate overall hunk match score
+	score := float64(matches) / float64(total)
+	t.Logf("Overall hunk match score: %.2f", score)
+	assert.Equal(t, 1.0, score, "Perfect match at line level")
+
+	// However, individual line scores show the differences:
+	// Test the two buggy lines specifically
+	score1 := fuzzyMatchScore(removed[1].Normalized, added[1].Normalized)
+	score2 := fuzzyMatchScore(removed[5].Normalized, added[5].Normalized)
+
+	t.Logf("Buggy line 1 score: %.4f", score1)
+	t.Logf("Buggy line 2 score: %.4f", score2)
+
+	// These should be less than 1.0 (not perfect)
+	assert.Less(t, score1, 1.0, "Buggy line should not be perfect match")
+	assert.Less(t, score2, 1.0, "Buggy line should not be perfect match")
+
+	// But above 90%
+	assert.Greater(t, score1, 0.90, "Still high similarity")
+	assert.Greater(t, score2, 0.90, "Still high similarity")
+}
+
 // Integration test using actual git repository
 func TestIntegration_RealGitCommit(t *testing.T) {
 	repo, err := git.PlainOpen(".")

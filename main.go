@@ -92,6 +92,28 @@ type FilePair struct {
 	Dest   string
 }
 
+type Hunk struct {
+	Lines      []Line
+	StartLine  int // Line number in original file (for context)
+	IsRemoval  bool
+	IsAddition bool
+	IsMixed    bool // Has both removals and additions
+}
+
+type HunkMatch struct {
+	RemovalHunk  *Hunk
+	AdditionHunk *Hunk
+	MatchScore   float64 // 0.0 to 1.0
+	MatchedLines int
+}
+
+type HunkRelationship struct {
+	Type          string // "move", "split", "merge", "complex", "added", "removed"
+	RemovalHunks  []*Hunk
+	AdditionHunks []*Hunk
+	Matches       []HunkMatch
+}
+
 func openRepository() (*git.Repository, error) {
 	// Use --git-common-dir to support worktrees
 	// In worktrees, this returns the main repo's .git directory where objects live
@@ -982,4 +1004,101 @@ func printResults(sourceFile, destFile string, result DiffResult) {
 	fmt.Printf("\nPure moves: %d lines\n", result.PureMove)
 	fmt.Printf("Substantive changes: %d lines\n", len(result.Substantive))
 	fmt.Printf("Extraction is %d%% pure\n", purity)
+}
+
+// fuzzyMatchScore calculates similarity between two strings after normalizing whitespace
+// Returns 0.0 to 1.0 where 1.0 is identical
+func fuzzyMatchScore(s1, s2 string) float64 {
+	// Normalize: collapse whitespace to single spaces, trim
+	norm1 := strings.Join(strings.Fields(s1), " ")
+	norm2 := strings.Join(strings.Fields(s2), " ")
+
+	if norm1 == norm2 {
+		return 1.0
+	}
+
+	if len(norm1) == 0 && len(norm2) == 0 {
+		return 1.0
+	}
+
+	if len(norm1) == 0 || len(norm2) == 0 {
+		return 0.0
+	}
+
+	// Use simple character-based similarity
+	// Count matching characters in order
+	matches := 0
+	i, j := 0, 0
+	for i < len(norm1) && j < len(norm2) {
+		if norm1[i] == norm2[j] {
+			matches++
+			i++
+			j++
+		} else {
+			// Skip ahead in the longer string
+			if len(norm1)-i > len(norm2)-j {
+				i++
+			} else {
+				j++
+			}
+		}
+	}
+
+	// Score based on matches vs average length
+	avgLen := float64(len(norm1)+len(norm2)) / 2.0
+	return float64(matches) / avgLen
+}
+
+// fuzzyMatchLines calculates how many lines from lines1 fuzzy match lines in lines2
+// Returns (matchCount, totalLines1)
+func fuzzyMatchLines(lines1, lines2 []Line, threshold float64) (int, int) {
+	if len(lines1) == 0 {
+		return 0, 0
+	}
+
+	matches := 0
+	used := make(map[int]bool)
+
+	for _, line1 := range lines1 {
+		bestScore := 0.0
+		bestIdx := -1
+
+		for j, line2 := range lines2 {
+			if used[j] {
+				continue
+			}
+
+			score := fuzzyMatchScore(line1.Normalized, line2.Normalized)
+			if score > bestScore {
+				bestScore = score
+				bestIdx = j
+			}
+		}
+
+		if bestScore >= threshold {
+			matches++
+			if bestIdx >= 0 {
+				used[bestIdx] = true
+			}
+		}
+	}
+
+	return matches, len(lines1)
+}
+
+// calculateHunkMatchScore computes match score between two hunks
+func calculateHunkMatchScore(removal, addition *Hunk, threshold float64) HunkMatch {
+	matchedLines, totalLines := fuzzyMatchLines(removal.Lines, addition.Lines, threshold)
+
+	score := 0.0
+	if totalLines > 0 {
+		score = float64(matchedLines) / float64(totalLines)
+	}
+
+	return HunkMatch{
+		RemovalHunk:  removal,
+		AdditionHunk: addition,
+		MatchScore:   score,
+		MatchedLines: matchedLines,
+	}
 }
