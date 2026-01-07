@@ -1010,3 +1010,254 @@ func TestIntegration_RealGitCommit(t *testing.T) {
 			result.PureMove, len(result.Substantive), purity)
 	}
 }
+
+func TestBuildOverlapMatrix(t *testing.T) {
+	removal1 := &Hunk{
+		Lines: []Line{
+			{Content: "func old() {", Normalized: "func old() {"},
+			{Content: "  return 42", Normalized: "return 42"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsRemoval: true,
+	}
+
+	removal2 := &Hunk{
+		Lines: []Line{
+			{Content: "func another() {", Normalized: "func another() {"},
+			{Content: "  return 100", Normalized: "return 100"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsRemoval: true,
+	}
+
+	addition1 := &Hunk{
+		Lines: []Line{
+			{Content: "func old() {", Normalized: "func old() {"},
+			{Content: "  return 42", Normalized: "return 42"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsAddition: true,
+	}
+
+	addition2 := &Hunk{
+		Lines: []Line{
+			{Content: "func different() {", Normalized: "func different() {"},
+			{Content: "  return 99", Normalized: "return 99"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsAddition: true,
+	}
+
+	removals := []*Hunk{removal1, removal2}
+	additions := []*Hunk{addition1, addition2}
+
+	matrix := buildOverlapMatrix(removals, additions, 0.90)
+
+	assert.Len(t, matrix, 2, "Should have entry for each removal")
+	assert.Len(t, matrix[removal1], 2, "Each removal should have scores for all additions")
+
+	// Check match scores
+	match1_1 := matrix[removal1][addition1]
+	assert.Equal(t, 1.0, match1_1.MatchScore, "Perfect match should score 1.0")
+
+	match1_2 := matrix[removal1][addition2]
+	assert.Less(t, match1_2.MatchScore, 0.5, "Different functions should score low")
+
+	match2_1 := matrix[removal2][addition1]
+	assert.Less(t, match2_1.MatchScore, 0.5, "Different functions should score low")
+}
+
+func TestDetectRelationships_OneToOneMove(t *testing.T) {
+	removal := &Hunk{
+		Lines: []Line{
+			{Content: "line 1", Normalized: "line 1"},
+			{Content: "line 2", Normalized: "line 2"},
+		},
+		IsRemoval: true,
+	}
+
+	addition := &Hunk{
+		Lines: []Line{
+			{Content: "line 1", Normalized: "line 1"},
+			{Content: "line 2", Normalized: "line 2"},
+		},
+		IsAddition: true,
+	}
+
+	matrix := buildOverlapMatrix([]*Hunk{removal}, []*Hunk{addition}, 0.90)
+	relationships := detectRelationships(matrix, 0.30)
+
+	require.Len(t, relationships, 1, "Should detect one relationship")
+	assert.Equal(t, "move", relationships[0].Type)
+	assert.Len(t, relationships[0].RemovalHunks, 1)
+	assert.Len(t, relationships[0].AdditionHunks, 1)
+	assert.Equal(t, removal, relationships[0].RemovalHunks[0])
+	assert.Equal(t, addition, relationships[0].AdditionHunks[0])
+}
+
+func TestDetectRelationships_Split(t *testing.T) {
+	// One removal splits into two additions
+	removal := &Hunk{
+		Lines: []Line{
+			{Content: "func big() {", Normalized: "func big() {"},
+			{Content: "  part1()", Normalized: "part1()"},
+			{Content: "  part2()", Normalized: "part2()"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsRemoval: true,
+	}
+
+	addition1 := &Hunk{
+		Lines: []Line{
+			{Content: "func big() {", Normalized: "func big() {"},
+			{Content: "  part1()", Normalized: "part1()"},
+		},
+		IsAddition: true,
+	}
+
+	addition2 := &Hunk{
+		Lines: []Line{
+			{Content: "  part2()", Normalized: "part2()"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsAddition: true,
+	}
+
+	matrix := buildOverlapMatrix([]*Hunk{removal}, []*Hunk{addition1, addition2}, 0.90)
+	relationships := detectRelationships(matrix, 0.30)
+
+	require.Len(t, relationships, 1, "Should detect one relationship")
+	assert.Equal(t, "split", relationships[0].Type)
+	assert.Len(t, relationships[0].RemovalHunks, 1)
+	assert.Len(t, relationships[0].AdditionHunks, 2)
+	assert.Equal(t, removal, relationships[0].RemovalHunks[0])
+}
+
+func TestDetectRelationships_Merge(t *testing.T) {
+	// Two removals merge into one addition
+	removal1 := &Hunk{
+		Lines: []Line{
+			{Content: "func partA() {", Normalized: "func partA() {"},
+			{Content: "  return 1", Normalized: "return 1"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsRemoval: true,
+	}
+
+	removal2 := &Hunk{
+		Lines: []Line{
+			{Content: "func partB() {", Normalized: "func partB() {"},
+			{Content: "  return 2", Normalized: "return 2"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsRemoval: true,
+	}
+
+	addition := &Hunk{
+		Lines: []Line{
+			{Content: "func partA() {", Normalized: "func partA() {"},
+			{Content: "  return 1", Normalized: "return 1"},
+			{Content: "}", Normalized: "}"},
+			{Content: "func partB() {", Normalized: "func partB() {"},
+			{Content: "  return 2", Normalized: "return 2"},
+			{Content: "}", Normalized: "}"},
+		},
+		IsAddition: true,
+	}
+
+	matrix := buildOverlapMatrix([]*Hunk{removal1, removal2}, []*Hunk{addition}, 0.90)
+	relationships := detectRelationships(matrix, 0.30)
+
+	require.Len(t, relationships, 1, "Should detect one relationship")
+	assert.Equal(t, "merge", relationships[0].Type)
+	assert.Len(t, relationships[0].RemovalHunks, 2)
+	assert.Len(t, relationships[0].AdditionHunks, 1)
+	assert.Equal(t, addition, relationships[0].AdditionHunks[0])
+}
+
+func TestDetectRelationships_Unmatched(t *testing.T) {
+	removal := &Hunk{
+		Lines: []Line{
+			{Content: "old code", Normalized: "old code"},
+		},
+		IsRemoval: true,
+	}
+
+	addition := &Hunk{
+		Lines: []Line{
+			{Content: "completely new", Normalized: "completely new"},
+		},
+		IsAddition: true,
+	}
+
+	matrix := buildOverlapMatrix([]*Hunk{removal}, []*Hunk{addition}, 0.90)
+	relationships := detectRelationships(matrix, 0.30)
+
+	// Should detect both as unmatched (below threshold)
+	require.Len(t, relationships, 2, "Should detect two relationships")
+
+	var removedRel, addedRel *HunkRelationship
+	for i := range relationships {
+		if relationships[i].Type == "removed" {
+			removedRel = &relationships[i]
+		} else if relationships[i].Type == "added" {
+			addedRel = &relationships[i]
+		}
+	}
+
+	require.NotNil(t, removedRel, "Should have removed relationship")
+	require.NotNil(t, addedRel, "Should have added relationship")
+
+	assert.Len(t, removedRel.RemovalHunks, 1)
+	assert.Len(t, removedRel.AdditionHunks, 0)
+
+	assert.Len(t, addedRel.RemovalHunks, 0)
+	assert.Len(t, addedRel.AdditionHunks, 1)
+}
+
+func TestDetectRelationships_ComplexScenario(t *testing.T) {
+	// Mix of move, split, merge, and unmatched
+	removal1 := &Hunk{Lines: []Line{{Content: "move me", Normalized: "move me"}}, IsRemoval: true}
+	removal2 := &Hunk{
+		Lines: []Line{
+			{Content: "split A", Normalized: "split A"},
+			{Content: "split B", Normalized: "split B"},
+		},
+		IsRemoval: true,
+	}
+	removal3 := &Hunk{Lines: []Line{{Content: "merge me 1", Normalized: "merge me 1"}}, IsRemoval: true}
+	removal4 := &Hunk{Lines: []Line{{Content: "merge me 2", Normalized: "merge me 2"}}, IsRemoval: true}
+	removal5 := &Hunk{Lines: []Line{{Content: "deleted", Normalized: "deleted"}}, IsRemoval: true}
+
+	addition1 := &Hunk{Lines: []Line{{Content: "move me", Normalized: "move me"}}, IsAddition: true}
+	addition2 := &Hunk{Lines: []Line{{Content: "split A", Normalized: "split A"}}, IsAddition: true}
+	addition3 := &Hunk{Lines: []Line{{Content: "split B", Normalized: "split B"}}, IsAddition: true}
+	addition4 := &Hunk{
+		Lines: []Line{
+			{Content: "merge me 1", Normalized: "merge me 1"},
+			{Content: "merge me 2", Normalized: "merge me 2"},
+		},
+		IsAddition: true,
+	}
+	addition5 := &Hunk{Lines: []Line{{Content: "brand new", Normalized: "brand new"}}, IsAddition: true}
+
+	removals := []*Hunk{removal1, removal2, removal3, removal4, removal5}
+	additions := []*Hunk{addition1, addition2, addition3, addition4, addition5}
+
+	matrix := buildOverlapMatrix(removals, additions, 0.90)
+	relationships := detectRelationships(matrix, 0.30)
+
+	// Count relationship types
+	typeCounts := make(map[string]int)
+	for _, rel := range relationships {
+		typeCounts[rel.Type]++
+	}
+
+	t.Logf("Detected relationships: %+v", typeCounts)
+
+	assert.Greater(t, typeCounts["move"], 0, "Should detect move")
+	assert.Greater(t, typeCounts["split"], 0, "Should detect split")
+	assert.Greater(t, typeCounts["merge"], 0, "Should detect merge")
+	assert.Greater(t, typeCounts["removed"], 0, "Should detect deleted")
+	assert.Greater(t, typeCounts["added"], 0, "Should detect added")
+}

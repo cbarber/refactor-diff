@@ -29,6 +29,7 @@ const (
 var noColor bool
 var diffFile string
 var matchStats bool
+var grouped bool
 
 func colorize(text, color string) string {
 	if noColor {
@@ -157,6 +158,7 @@ func main() {
 	flag.BoolVar(&noColor, "no-color", false, "Disable color output")
 	flag.StringVar(&diffFile, "diff-file", "", "Parse a git diff file instead of using git repo")
 	flag.BoolVar(&matchStats, "match-stats", false, "Show debug statistics about file matching")
+	flag.BoolVar(&grouped, "grouped", false, "Show grouped output by hunk relationship type")
 	flag.Parse()
 
 	if diffFile != "" {
@@ -440,8 +442,17 @@ func analyzeFilePairFromDiff(diffPath string, sourceFile, destFile string) {
 		added[i].Normalized = normalize(added[i].Content)
 	}
 
-	result := compareMoves(removed, added)
-	printResults(sourceFile, destFile, result)
+	if grouped {
+		// Use grouped output format
+		removalHunks, additionHunks, mixedHunks := extractHunks(removed, added)
+		matrix := buildOverlapMatrix(removalHunks, additionHunks, 0.7)
+		relationships := detectRelationships(matrix, 0.9)
+		printHunkAnalysis(sourceFile, destFile, relationships, mixedHunks)
+	} else {
+		// Use original line-based output
+		result := compareMoves(removed, added)
+		printResults(sourceFile, destFile, result)
+	}
 }
 
 func extractLinesFromDiff(content, targetFile, prefix string) []Line {
@@ -714,11 +725,17 @@ func analyzeFilePair(repo *git.Repository, commit, sourceFile, destFile string) 
 		added[i].Normalized = normalize(added[i].Content)
 	}
 
-	// Find differences
-	result := compareMoves(removed, added)
-
-	// Print results
-	printResults(sourceFile, destFile, result)
+	if grouped {
+		// Use grouped output format
+		removalHunks, additionHunks, mixedHunks := extractHunks(removed, added)
+		matrix := buildOverlapMatrix(removalHunks, additionHunks, 0.7)
+		relationships := detectRelationships(matrix, 0.9)
+		printHunkAnalysis(sourceFile, destFile, relationships, mixedHunks)
+	} else {
+		// Use original line-based output
+		result := compareMoves(removed, added)
+		printResults(sourceFile, destFile, result)
+	}
 }
 
 func getRemovedLines(repo *git.Repository, commit, file string) ([]Line, error) {
@@ -1100,5 +1117,481 @@ func calculateHunkMatchScore(removal, addition *Hunk, threshold float64) HunkMat
 		AdditionHunk: addition,
 		MatchScore:   score,
 		MatchedLines: matchedLines,
+	}
+}
+
+// buildOverlapMatrix calculates match scores between all removal and addition hunks
+// Returns a map: removal hunk -> (addition hunk -> match)
+func buildOverlapMatrix(removals, additions []*Hunk, lineThreshold float64) map[*Hunk]map[*Hunk]HunkMatch {
+	matrix := make(map[*Hunk]map[*Hunk]HunkMatch)
+
+	for _, removal := range removals {
+		matrix[removal] = make(map[*Hunk]HunkMatch)
+		for _, addition := range additions {
+			match := calculateHunkMatchScore(removal, addition, lineThreshold)
+			matrix[removal][addition] = match
+		}
+	}
+
+	return matrix
+}
+
+// detectRelationships analyzes the overlap matrix to identify hunk relationships
+// (1:1 moves, splits, merges, unmatched)
+func detectRelationships(matrix map[*Hunk]map[*Hunk]HunkMatch, hunkThreshold float64) []HunkRelationship {
+	var relationships []HunkRelationship
+
+	// Track which additions have been used
+	usedAdditions := make(map[*Hunk]bool)
+
+	// Track removals that match multiple additions (potential splits)
+	for removal, additionMatches := range matrix {
+		var matchedAdditions []*Hunk
+		var matches []HunkMatch
+
+		for addition, match := range additionMatches {
+			if match.MatchScore >= hunkThreshold {
+				matchedAdditions = append(matchedAdditions, addition)
+				matches = append(matches, match)
+			}
+		}
+
+		if len(matchedAdditions) == 0 {
+			// Unmatched removal
+			relationships = append(relationships, HunkRelationship{
+				Type:          "removed",
+				RemovalHunks:  []*Hunk{removal},
+				AdditionHunks: []*Hunk{},
+				Matches:       []HunkMatch{},
+			})
+		} else if len(matchedAdditions) == 1 {
+			// Potential 1:1 move (verify it's not also a merge)
+			// Mark addition as used temporarily
+			usedAdditions[matchedAdditions[0]] = true
+
+			relationships = append(relationships, HunkRelationship{
+				Type:          "move",
+				RemovalHunks:  []*Hunk{removal},
+				AdditionHunks: matchedAdditions,
+				Matches:       matches,
+			})
+		} else {
+			// Split: one removal matches multiple additions
+			for _, addition := range matchedAdditions {
+				usedAdditions[addition] = true
+			}
+
+			relationships = append(relationships, HunkRelationship{
+				Type:          "split",
+				RemovalHunks:  []*Hunk{removal},
+				AdditionHunks: matchedAdditions,
+				Matches:       matches,
+			})
+		}
+	}
+
+	// Second pass: detect merges (multiple removals → one addition)
+	// Look for additions that appear in multiple relationships
+	additionToRemovals := make(map[*Hunk][]*Hunk)
+	additionToMatches := make(map[*Hunk][]HunkMatch)
+
+	for removal, additionMatches := range matrix {
+		for addition, match := range additionMatches {
+			if match.MatchScore >= hunkThreshold {
+				additionToRemovals[addition] = append(additionToRemovals[addition], removal)
+				additionToMatches[addition] = append(additionToMatches[addition], match)
+			}
+		}
+	}
+
+	// Update relationships: convert "move" to "merge" if multiple removals match same addition
+	updatedRelationships := make([]HunkRelationship, 0, len(relationships))
+	processedAdditions := make(map[*Hunk]bool)
+
+	for _, rel := range relationships {
+		if rel.Type == "move" && len(rel.AdditionHunks) == 1 {
+			addition := rel.AdditionHunks[0]
+			if processedAdditions[addition] {
+				// Already handled as part of a merge
+				continue
+			}
+
+			// Check if this addition has multiple removals
+			removals := additionToRemovals[addition]
+			if len(removals) > 1 {
+				// This is a merge
+				updatedRelationships = append(updatedRelationships, HunkRelationship{
+					Type:          "merge",
+					RemovalHunks:  removals,
+					AdditionHunks: []*Hunk{addition},
+					Matches:       additionToMatches[addition],
+				})
+				processedAdditions[addition] = true
+			} else {
+				// Keep as 1:1 move
+				updatedRelationships = append(updatedRelationships, rel)
+				processedAdditions[addition] = true
+			}
+		} else if rel.Type == "split" {
+			// Mark all additions in this split as processed
+			for _, addition := range rel.AdditionHunks {
+				processedAdditions[addition] = true
+			}
+			updatedRelationships = append(updatedRelationships, rel)
+		} else {
+			updatedRelationships = append(updatedRelationships, rel)
+		}
+	}
+
+	// Find unmatched additions
+	for addition := range additionToRemovals {
+		if !processedAdditions[addition] && len(additionToRemovals[addition]) == 0 {
+			updatedRelationships = append(updatedRelationships, HunkRelationship{
+				Type:          "added",
+				RemovalHunks:  []*Hunk{},
+				AdditionHunks: []*Hunk{addition},
+				Matches:       []HunkMatch{},
+			})
+		}
+	}
+
+	// Also check for additions that were never scored above threshold
+	for _, additionMatches := range matrix {
+		for addition := range additionMatches {
+			if !processedAdditions[addition] && !usedAdditions[addition] {
+				hasMatch := false
+				for _, match := range additionMatches {
+					if match.AdditionHunk == addition && match.MatchScore >= hunkThreshold {
+						hasMatch = true
+						break
+					}
+				}
+				if !hasMatch {
+					updatedRelationships = append(updatedRelationships, HunkRelationship{
+						Type:          "added",
+						RemovalHunks:  []*Hunk{},
+						AdditionHunks: []*Hunk{addition},
+						Matches:       []HunkMatch{},
+					})
+					processedAdditions[addition] = true
+				}
+			}
+		}
+	}
+
+	return updatedRelationships
+}
+
+// extractHunks separates removed and added lines into hunks
+func extractHunks(removed, added []Line) ([]*Hunk, []*Hunk, []*Hunk) {
+	var removalHunks []*Hunk
+	var additionHunks []*Hunk
+	var mixedHunks []*Hunk
+
+	// For now, treat all removed lines as one hunk and all added lines as one hunk
+	// This is a simplified version - could be enhanced to detect actual hunk boundaries
+	if len(removed) > 0 {
+		removalHunks = append(removalHunks, &Hunk{
+			Lines:      removed,
+			StartLine:  removed[0].LineNumber,
+			IsRemoval:  true,
+			IsAddition: false,
+			IsMixed:    false,
+		})
+	}
+
+	if len(added) > 0 {
+		additionHunks = append(additionHunks, &Hunk{
+			Lines:      added,
+			StartLine:  added[0].LineNumber,
+			IsRemoval:  false,
+			IsAddition: true,
+			IsMixed:    false,
+		})
+	}
+
+	return removalHunks, additionHunks, mixedHunks
+}
+
+// characterDiff returns strings highlighting character-level differences
+func characterDiff(s1, s2 string) (string, string) {
+	// Use difflib for character-level diff
+	chars1 := strings.Split(s1, "")
+	chars2 := strings.Split(s2, "")
+
+	matcher := difflib.NewMatcher(chars1, chars2)
+	opcodes := matcher.GetOpCodes()
+
+	var result1, result2 strings.Builder
+
+	for _, op := range opcodes {
+		switch op.Tag {
+		case 'e': // equal
+			result1.WriteString(s1[op.I1:op.I2])
+			result2.WriteString(s2[op.J1:op.J2])
+		case 'r': // replace
+			result1.WriteString(colorize(s1[op.I1:op.I2], colorRed))
+			result2.WriteString(colorize(s2[op.J1:op.J2], colorGreen))
+		case 'd': // delete
+			result1.WriteString(colorize(s1[op.I1:op.I2], colorRed))
+		case 'i': // insert
+			result2.WriteString(colorize(s2[op.J1:op.J2], colorGreen))
+		}
+	}
+
+	return result1.String(), result2.String()
+}
+
+// printHunkAnalysis prints grouped output by hunk relationship type
+func printHunkAnalysis(sourceFile, destFile string, relationships []HunkRelationship, mixed []*Hunk) {
+	fmt.Printf("--- %s\n", sourceFile)
+	fmt.Printf("+++ %s\n", destFile)
+	fmt.Println()
+
+	// Calculate summary statistics
+	var pureMovesCount, pureLinesCount int
+	var splitsCount, mergesCount, addedCount, removedCount int
+
+	for _, rel := range relationships {
+		switch rel.Type {
+		case "move":
+			pureMovesCount++
+			for _, hunk := range rel.RemovalHunks {
+				pureLinesCount += len(hunk.Lines)
+			}
+		case "split":
+			splitsCount++
+		case "merge":
+			mergesCount++
+		case "added":
+			addedCount++
+		case "removed":
+			removedCount++
+		}
+	}
+
+	// Print summary
+	fmt.Println("Summary:")
+	fmt.Printf("  Pure moves:     %d hunks, %d lines\n", pureMovesCount, pureLinesCount)
+	if splitsCount > 0 {
+		fmt.Printf("  Splits:         %d\n", splitsCount)
+	}
+	if mergesCount > 0 {
+		fmt.Printf("  Merges:         %d\n", mergesCount)
+	}
+	if addedCount > 0 {
+		fmt.Printf("  Added:          %d hunks\n", addedCount)
+	}
+	if removedCount > 0 {
+		fmt.Printf("  Removed:        %d hunks\n", removedCount)
+	}
+	fmt.Println()
+
+	// Print simple moves (1:1 matches above 90%)
+	hasMoves := false
+	for _, rel := range relationships {
+		if rel.Type == "move" {
+			if !hasMoves {
+				fmt.Println(strings.Repeat("═", 80))
+				fmt.Println("Simple moves (1:1 matches above 90%):")
+				fmt.Println()
+				hasMoves = true
+			}
+
+			match := rel.Matches[0]
+			fmt.Printf("Hunk: (%.0f%% match)\n", match.MatchScore*100)
+
+			// Show line-by-line differences using proper sequence matching
+			remLines := match.RemovalHunk.Lines
+			addLines := match.AdditionHunk.Lines
+
+			// Use difflib to properly align the lines
+			remStrs := make([]string, len(remLines))
+			for i, line := range remLines {
+				remStrs[i] = line.Normalized
+			}
+			addStrs := make([]string, len(addLines))
+			for i, line := range addLines {
+				addStrs[i] = line.Normalized
+			}
+
+			matcher := difflib.NewMatcher(remStrs, addStrs)
+			opcodes := matcher.GetOpCodes()
+
+			hasOutput := false
+			for _, op := range opcodes {
+				switch op.Tag {
+				case 'e': // equal - skip identical lines
+					continue
+				case 'r': // replace - show character-level diff
+					for i := 0; i < (op.I2 - op.I1); i++ {
+						remIdx := op.I1 + i
+						addIdx := op.J1 + i
+						if addIdx < op.J2 {
+							remContent := remLines[remIdx].Content
+							addContent := addLines[addIdx].Content
+							// Only show character diff if lines are somewhat similar
+							score := fuzzyMatchScore(remLines[remIdx].Normalized, addLines[addIdx].Normalized)
+							if score > 0.5 {
+								diff1, diff2 := characterDiff(remContent, addContent)
+								fmt.Printf("  %s\n", colorize("-", colorRed)+diff1)
+								fmt.Printf("  %s\n", colorize("+", colorGreen)+diff2)
+							} else {
+								fmt.Printf("  %s\n", colorize("-"+remContent, colorRed))
+								fmt.Printf("  %s\n", colorize("+"+addContent, colorGreen))
+							}
+							hasOutput = true
+						} else {
+							fmt.Printf("  %s\n", colorize("-"+remLines[remIdx].Content, colorRed))
+							hasOutput = true
+						}
+					}
+					// Handle any extra added lines in this replace block
+					for i := (op.I2 - op.I1); i < (op.J2 - op.J1); i++ {
+						addIdx := op.J1 + i
+						fmt.Printf("  %s\n", colorize("+"+addLines[addIdx].Content, colorGreen))
+						hasOutput = true
+					}
+				case 'd': // delete
+					for i := op.I1; i < op.I2; i++ {
+						fmt.Printf("  %s\n", colorize("-"+remLines[i].Content, colorRed))
+						hasOutput = true
+					}
+				case 'i': // insert
+					for i := op.J1; i < op.J2; i++ {
+						fmt.Printf("  %s\n", colorize("+"+addLines[i].Content, colorGreen))
+						hasOutput = true
+					}
+				}
+			}
+
+			if !hasOutput {
+				fmt.Println("  (no differences)")
+			}
+			fmt.Println()
+		}
+	}
+
+	// Print splits (1 → many)
+	hasSplits := false
+	for _, rel := range relationships {
+		if rel.Type == "split" {
+			if !hasSplits {
+				fmt.Println(strings.Repeat("═", 80))
+				fmt.Println("Splits (1 → many):")
+				fmt.Println()
+				hasSplits = true
+			}
+
+			removal := rel.RemovalHunks[0]
+			fmt.Printf("Hunk from %s:%d-%d split into:\n",
+				sourceFile,
+				removal.StartLine,
+				removal.StartLine+len(removal.Lines)-1)
+
+			for i, match := range rel.Matches {
+				addition := rel.AdditionHunks[i]
+				percentage := float64(len(addition.Lines)) / float64(len(removal.Lines)) * 100
+				fmt.Printf("  → %s:%d-%d (%.0f%% of original, %.0f%% match)\n",
+					destFile,
+					addition.StartLine,
+					addition.StartLine+len(addition.Lines)-1,
+					percentage,
+					match.MatchScore*100)
+
+				// Show differences
+				fmt.Println("    Lines with differences:")
+				remLines := removal.Lines
+				addLines := addition.Lines
+
+				for j := 0; j < len(addLines) && j < len(remLines); j++ {
+					if remLines[j].Normalized != addLines[j].Normalized {
+						diff1, diff2 := characterDiff(remLines[j].Content, addLines[j].Content)
+						fmt.Printf("      %s\n", colorize("-", colorRed)+diff1)
+						fmt.Printf("      %s\n", colorize("+", colorGreen)+diff2)
+					}
+				}
+			}
+			fmt.Println()
+		}
+	}
+
+	// Print merges (many → 1)
+	hasMerges := false
+	for _, rel := range relationships {
+		if rel.Type == "merge" {
+			if !hasMerges {
+				fmt.Println(strings.Repeat("═", 80))
+				fmt.Println("Merges (many → 1):")
+				fmt.Println()
+				hasMerges = true
+			}
+
+			addition := rel.AdditionHunks[0]
+			fmt.Printf("Hunks merged into %s:%d-%d:\n",
+				destFile,
+				addition.StartLine,
+				addition.StartLine+len(addition.Lines)-1)
+
+			for i, match := range rel.Matches {
+				removal := rel.RemovalHunks[i]
+				fmt.Printf("  ← %s:%d-%d (%.0f%% match)\n",
+					sourceFile,
+					removal.StartLine,
+					removal.StartLine+len(removal.Lines)-1,
+					match.MatchScore*100)
+			}
+			fmt.Println()
+		}
+	}
+
+	// Print added hunks
+	hasAdded := false
+	for _, rel := range relationships {
+		if rel.Type == "added" {
+			if !hasAdded {
+				fmt.Println(strings.Repeat("═", 80))
+				fmt.Println("Added (new code):")
+				fmt.Println()
+				hasAdded = true
+			}
+
+			addition := rel.AdditionHunks[0]
+			fmt.Printf("New hunk at %s:%d-%d (%d lines):\n",
+				destFile,
+				addition.StartLine,
+				addition.StartLine+len(addition.Lines)-1,
+				len(addition.Lines))
+
+			for _, line := range addition.Lines {
+				fmt.Printf("  %s\n", colorize("+"+line.Content, colorGreen))
+			}
+			fmt.Println()
+		}
+	}
+
+	// Print removed hunks
+	hasRemoved := false
+	for _, rel := range relationships {
+		if rel.Type == "removed" {
+			if !hasRemoved {
+				fmt.Println(strings.Repeat("═", 80))
+				fmt.Println("Removed (deleted code):")
+				fmt.Println()
+				hasRemoved = true
+			}
+
+			removal := rel.RemovalHunks[0]
+			fmt.Printf("Removed hunk at %s:%d-%d (%d lines):\n",
+				sourceFile,
+				removal.StartLine,
+				removal.StartLine+len(removal.Lines)-1,
+				len(removal.Lines))
+
+			for _, line := range removal.Lines {
+				fmt.Printf("  %s\n", colorize("-"+line.Content, colorRed))
+			}
+			fmt.Println()
+		}
 	}
 }
