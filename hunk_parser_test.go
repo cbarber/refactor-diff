@@ -144,15 +144,163 @@ func TestParseFileIntoHunks(t *testing.T) {
 	}
 }
 
-// TestParseFileIntoHunksWithDiffFile tests parsing from a diff file
-func TestParseFileIntoHunksWithDiffFile(t *testing.T) {
+// TestParseRawDiffIntoHunks tests parsing hunks from a raw unified diff file
+func TestParseRawDiffIntoHunks(t *testing.T) {
 	diffPath := "example-dreamfi.diff"
 	if _, err := os.Stat(diffPath); os.IsNotExist(err) {
 		t.Skipf("Diff file %s not found, skipping test", diffPath)
 	}
 
-	// For this test, we would need to parse the diff file into a FilePatch
-	// This is more complex because we need to convert the raw diff into go-git's format
-	// For now, this test demonstrates the API usage pattern
-	t.Skip("Parsing raw diff files into FilePatch requires additional implementation")
+	content, err := os.ReadFile(diffPath)
+	if err != nil {
+		t.Fatalf("Failed to read diff file: %v", err)
+	}
+
+	// Test parsing the apiSlice.ts file
+	sourceFile := "client/packages/shared/src/store/api/apiSlice.ts"
+	destFile := "client/packages/shared/src/store/api/apiSlice.ts"
+
+	removals, additions, mixed, err := parseRawDiffIntoHunks(string(content), sourceFile, destFile)
+	if err != nil {
+		t.Fatalf("Failed to parse hunks: %v", err)
+	}
+
+	// Print results
+	fmt.Printf("\n=== File: %s ===\n", sourceFile)
+	fmt.Printf("Removal-only hunks: %d\n", len(removals))
+	fmt.Printf("Addition-only hunks: %d\n", len(additions))
+	fmt.Printf("Mixed hunks: %d\n", len(mixed))
+
+	// The example-dreamfi.diff has multiple @@ sections for this file
+	// We should detect multiple hunks, not just one giant hunk
+	totalHunks := len(removals) + len(additions) + len(mixed)
+	if totalHunks == 0 {
+		t.Error("Expected at least one hunk, got zero")
+	}
+
+	// We expect multiple hunks for this file (it has 3 @@ sections)
+	if totalHunks < 3 {
+		t.Errorf("Expected at least 3 hunks based on @@ sections, got %d", totalHunks)
+	}
+
+	// Print details of each category
+	if len(removals) > 0 {
+		fmt.Println("\n--- Removal-only hunks ---")
+		for i, hunk := range removals {
+			fmt.Printf("Hunk %d (start line: %d, %d lines):\n", i+1, hunk.StartLine, len(hunk.Lines))
+			for _, line := range hunk.Lines[:min(3, len(hunk.Lines))] {
+				fmt.Printf("  -%s\n", line.Content)
+			}
+			if len(hunk.Lines) > 3 {
+				fmt.Printf("  ... (%d more lines)\n", len(hunk.Lines)-3)
+			}
+		}
+	}
+
+	if len(additions) > 0 {
+		fmt.Println("\n--- Addition-only hunks ---")
+		for i, hunk := range additions {
+			fmt.Printf("Hunk %d (start line: %d, %d lines):\n", i+1, hunk.StartLine, len(hunk.Lines))
+			for _, line := range hunk.Lines[:min(3, len(hunk.Lines))] {
+				fmt.Printf("  +%s\n", line.Content)
+			}
+			if len(hunk.Lines) > 3 {
+				fmt.Printf("  ... (%d more lines)\n", len(hunk.Lines)-3)
+			}
+		}
+	}
+
+	if len(mixed) > 0 {
+		fmt.Println("\n--- Mixed hunks ---")
+		for i, hunk := range mixed {
+			fmt.Printf("Hunk %d (start line: %d, %d lines):\n", i+1, hunk.StartLine, len(hunk.Lines))
+			for _, line := range hunk.Lines[:min(3, len(hunk.Lines))] {
+				fmt.Printf("   %s\n", line.Content)
+			}
+			if len(hunk.Lines) > 3 {
+				fmt.Printf("  ... (%d more lines)\n", len(hunk.Lines)-3)
+			}
+		}
+	}
+
+	// Verify that hunks have the correct flags set
+	for _, hunk := range removals {
+		if !hunk.IsRemoval || hunk.IsAddition || hunk.IsMixed {
+			t.Errorf("Removal hunk has incorrect flags: IsRemoval=%v, IsAddition=%v, IsMixed=%v",
+				hunk.IsRemoval, hunk.IsAddition, hunk.IsMixed)
+		}
+	}
+
+	for _, hunk := range additions {
+		if hunk.IsRemoval || !hunk.IsAddition || hunk.IsMixed {
+			t.Errorf("Addition hunk has incorrect flags: IsRemoval=%v, IsAddition=%v, IsMixed=%v",
+				hunk.IsRemoval, hunk.IsAddition, hunk.IsMixed)
+		}
+	}
+
+	for _, hunk := range mixed {
+		if hunk.IsRemoval || hunk.IsAddition || !hunk.IsMixed {
+			t.Errorf("Mixed hunk has incorrect flags: IsRemoval=%v, IsAddition=%v, IsMixed=%v",
+				hunk.IsRemoval, hunk.IsAddition, hunk.IsMixed)
+		}
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// TestParseRawDiffIntoHunksSeparateBlocks tests a diff with pure removal and addition hunks
+func TestParseRawDiffIntoHunksSeparateBlocks(t *testing.T) {
+	// Create a synthetic diff with clear separation between removals and additions
+	diffContent := `diff --git a/test.go b/test.go
+--- a/test.go
++++ b/test.go
+@@ -1,10 +1,10 @@
+ func oldFunction() {
+-	oldCode1()
+-	oldCode2()
+-	oldCode3()
++	newCode1()
++	newCode2()
++	newCode3()
+ }
+@@ -20,5 +20,8 @@
+ func anotherFunction() {
+-	removedCode()
+ }
++func addedFunction() {
++	addedCode()
++}
+`
+
+	removals, additions, mixed, err := parseRawDiffIntoHunks(diffContent, "test.go", "test.go")
+	if err != nil {
+		t.Fatalf("Failed to parse hunks: %v", err)
+	}
+
+	fmt.Printf("\n=== Synthetic test ===\n")
+	fmt.Printf("Removal-only hunks: %d\n", len(removals))
+	fmt.Printf("Addition-only hunks: %d\n", len(additions))
+	fmt.Printf("Mixed hunks: %d\n", len(mixed))
+
+	// First @@ section has mixed changes (3 removals + 3 additions adjacent)
+	// Second @@ section has 1 removal and 1 addition separated by context
+	// We expect: 1 mixed hunk from first section, 1 removal + 1 addition from second section
+	expectedMixed := 1
+	expectedRemovals := 1
+	expectedAdditions := 1
+
+	if len(mixed) != expectedMixed {
+		t.Errorf("Expected %d mixed hunks, got %d", expectedMixed, len(mixed))
+	}
+	if len(removals) != expectedRemovals {
+		t.Errorf("Expected %d removal hunks, got %d", expectedRemovals, len(removals))
+	}
+	if len(additions) != expectedAdditions {
+		t.Errorf("Expected %d addition hunks, got %d", expectedAdditions, len(additions))
+	}
 }
