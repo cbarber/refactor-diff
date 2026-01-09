@@ -88,7 +88,7 @@ func TestExpandMatch(t *testing.T) {
 			{Content: "package main", Normalized: "package main"},
 			{Content: "import (", Normalized: "import ("},
 			{Content: "func Worker() {", Normalized: "func Worker() {"},
-			{Content: "	client := riverpro.ClientFromContext[pgx.Tx](ctx)", Normalized: "client := riverpro.ClientFromContext[pgx.Tx](ctx)"},
+			{Content: "	client := service.GetClient[DatabaseTx](ctx)", Normalized: "client := service.GetClient[DatabaseTx](ctx)"},
 			{Content: "	return nil", Normalized: "return nil"},
 			{Content: "}", Normalized: "}"},
 		},
@@ -99,7 +99,7 @@ func TestExpandMatch(t *testing.T) {
 			{Content: "package work", Normalized: "package work"},
 			{Content: "import (", Normalized: "import ("},
 			{Content: "func Worker() {", Normalized: "func Worker() {"},
-			{Content: "	client := riverpro.ClientFromContext[*sql.Tx](ctx)", Normalized: "client := riverpro.ClientFromContext[*sql.Tx](ctx)"},
+			{Content: "	client := service.GetClient[*ConnectionTx](ctx)", Normalized: "client := service.GetClient[*ConnectionTx](ctx)"},
 			{Content: "	return nil", Normalized: "return nil"},
 			{Content: "}", Normalized: "}"},
 		},
@@ -136,7 +136,7 @@ func TestMatchHunksWithAnchors_SimpleCrossFileMove(t *testing.T) {
 	removalHunk := &Hunk{
 		Lines: []Line{
 			{Content: "func TransactionSaveWorker() error {", Normalized: "func TransactionSaveWorker() error {"},
-			{Content: "	client := riverpro.ClientFromContext[pgx.Tx](ctx)", Normalized: "client := riverpro.ClientFromContext[pgx.Tx](ctx)"},
+			{Content: "	client := service.GetClient[DatabaseTx](ctx)", Normalized: "client := service.GetClient[DatabaseTx](ctx)"},
 			{Content: "	return nil", Normalized: "return nil"},
 			{Content: "}", Normalized: "}"},
 		},
@@ -145,7 +145,7 @@ func TestMatchHunksWithAnchors_SimpleCrossFileMove(t *testing.T) {
 	additionHunk := &Hunk{
 		Lines: []Line{
 			{Content: "func TransactionSaveWorker() error {", Normalized: "func TransactionSaveWorker() error {"},
-			{Content: "	client := riverpro.ClientFromContext[pgx.Tx](ctx)", Normalized: "client := riverpro.ClientFromContext[pgx.Tx](ctx)"},
+			{Content: "	client := service.GetClient[DatabaseTx](ctx)", Normalized: "client := service.GetClient[DatabaseTx](ctx)"},
 			{Content: "	return nil", Normalized: "return nil"},
 			{Content: "}", Normalized: "}"},
 		},
