@@ -16,13 +16,9 @@ import (
 )
 
 const (
-	colorReset  = "\033[0m"
-	colorRed    = "\033[31m"
-	colorGreen  = "\033[32m"
-	colorYellow = "\033[33m"
-	colorBlue   = "\033[34m"
-	colorCyan   = "\033[36m"
-	colorBold   = "\033[1m"
+	colorReset = "\033[0m"
+	colorRed   = "\033[31m"
+	colorGreen = "\033[32m"
 )
 
 var noColor bool
@@ -214,32 +210,13 @@ func fuzzyMatchScore(s1, s2 string) float64 {
 	return float64(matches) / avgLen
 }
 
-// fuzzyMatchLines calculates how many lines from lines1 fuzzy match lines in lines2
-// Returns (matchCount, totalLines1)
-
-// calculateHunkMatchScore computes match score between two hunks
-
-// buildOverlapMatrix calculates match scores between all removal and addition hunks
-// Returns a map: removal hunk -> (addition hunk -> match)
-
-// detectRelationships analyzes the overlap matrix to identify hunk relationships
-// (1:1 moves, splits, merges, unmatched)
-
-// extractHunks separates removed and added lines into hunks
-
-// Helper function for absolute value
-
 // LineRange represents a range of lines within a hunk
 type LineRange struct {
 	Start int
 	End   int
 }
 
-func printAnchorMatchAnalysis(sourceFile, destFile string, sections []MatchedSection, allRemovals, allAdditions []*Hunk) {
-	fmt.Printf("--- %s\n", sourceFile)
-	fmt.Printf("+++ %s\n", destFile)
-	fmt.Println()
-
+func printAnchorMatchAnalysis(sections []MatchedSection, allRemovals, allAdditions []*Hunk) {
 	// Track which line ranges within each hunk were matched
 	matchedRemovalRanges := make(map[*Hunk][]LineRange)
 	matchedAdditionRanges := make(map[*Hunk][]LineRange)
@@ -463,28 +440,7 @@ func analyzeGloballyFromDiff(diffPath string) {
 		os.Exit(1)
 	}
 
-	// Parse all hunks globally (not limited to file pairs)
-	allRemovals, allAdditions, err := parseAllHunksGlobally(string(content))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error parsing diff: %v\n", err)
-		os.Exit(1)
-	}
-
-	// Run global anchor matching
-	allSections := matchHunksWithAnchors(allRemovals, allAdditions)
-
-	// Filter out low-quality matches
-	const minMatchThreshold = 0.85
-	matchedSections := []MatchedSection{}
-	for _, section := range allSections {
-		if section.MatchScore >= minMatchThreshold {
-			matchedSections = append(matchedSections, section)
-		}
-	}
-
-	// Don't group by file pairs - just show global results
-	// This prevents duplicate output when a file has changes to multiple destinations
-	printAnchorMatchAnalysis("", "", matchedSections, allRemovals, allAdditions)
+	analyzeGloballyFromString(string(content))
 }
 
 func analyzeGloballyFromCommit(repo *git.Repository, commitRef string) {
@@ -518,20 +474,20 @@ func analyzeGloballyFromCommit(repo *git.Repository, commitRef string) {
 		os.Exit(1)
 	}
 
-	// Use the patch string as a diff and analyze globally
 	diffContent := patch.String()
 
-	// Parse all hunks globally
+	analyzeGloballyFromString(diffContent)
+}
+
+func analyzeGloballyFromString(diffContent string) {
 	allRemovals, allAdditions, err := parseAllHunksGlobally(diffContent)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error parsing diff: %v\n", err)
 		os.Exit(1)
 	}
 
-	// Run global anchor matching
 	allSections := matchHunksWithAnchors(allRemovals, allAdditions)
 
-	// Filter out low-quality matches
 	const minMatchThreshold = 0.85
 	matchedSections := []MatchedSection{}
 	for _, section := range allSections {
@@ -540,7 +496,5 @@ func analyzeGloballyFromCommit(repo *git.Repository, commitRef string) {
 		}
 	}
 
-	// Don't group by file pairs - just show global results
-	// This prevents duplicate output when a file has changes to multiple destinations
-	printAnchorMatchAnalysis("", "", matchedSections, allRemovals, allAdditions)
+	printAnchorMatchAnalysis(matchedSections, allRemovals, allAdditions)
 }
