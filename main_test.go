@@ -99,42 +99,36 @@ func TestFuzzyMatchScore(t *testing.T) {
 		name      string
 		s1        string
 		s2        string
-		expected  float64
-		threshold float64 // minimum expected
+		threshold float64
 	}{
 		{
 			name:      "identical strings",
 			s1:        "client := service.GetClient[DatabaseTx](ctx)",
 			s2:        "client := service.GetClient[DatabaseTx](ctx)",
-			expected:  1.0,
 			threshold: 1.0,
 		},
 		{
 			name:      "whitespace differences only",
 			s1:        "client  :=  service.GetClient[DatabaseTx](ctx)",
 			s2:        "client := service.GetClient[DatabaseTx](ctx)",
-			expected:  1.0,
 			threshold: 1.0,
 		},
 		{
 			name:      "type parameter change - high similarity with small difference",
 			s1:        "client := service.GetClient[DatabaseTx](ctx)",
 			s2:        "client := service.GetClient[StorageTx](ctx)",
-			expected:  0.9,
 			threshold: 0.85,
 		},
 		{
 			name:      "type rename - high similarity",
 			s1:        "export type HandlerPaymentData = {",
 			s2:        "export type LedgerPaymentData = {",
-			expected:  0.9,
 			threshold: 0.85,
 		},
 		{
 			name:      "completely different",
 			s1:        "client := service.GetClient[DatabaseTx](ctx)",
 			s2:        "if err != nil { return err }",
-			expected:  0.2,
 			threshold: 0.0,
 		},
 	}
@@ -144,9 +138,6 @@ func TestFuzzyMatchScore(t *testing.T) {
 			score := fuzzyMatchScore(tt.s1, tt.s2)
 			t.Logf("Score: %.2f", score)
 			assert.GreaterOrEqual(t, score, tt.threshold, "Score should be at least threshold")
-			if tt.expected == 1.0 {
-				assert.Equal(t, 1.0, score, "Should be perfect match")
-			}
 		})
 	}
 }
